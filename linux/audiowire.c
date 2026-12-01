@@ -87,11 +87,10 @@ static int buscar(const struct sockaddr_in *d) {
     return -1;
 }
 
-/* Móviles por IP: desactivados (siguen conectados pero no reciben audio, solo
-   durante esta sesión) y bloqueados (se ignoran; se guardan en la configuración). */
+/* Móviles desactivados por IP (siguen conectados pero no reciben audio, solo durante
+   esta sesión). Los bloqueados van por clave, más abajo. */
 #define MAX_LISTA 32
 static uint32_t pausados[MAX_LISTA]; static int npausados = 0;
-static uint32_t bloqueados[MAX_LISTA]; static int nbloqueados = 0;
 typedef struct { uint32_t ip; char nombre[96]; } Nombre;
 static Nombre nombres[MAX_LISTA]; static int nnombres = 0;
 
@@ -140,32 +139,6 @@ static void guardar_archivo(const char *archivo, const char *txt) {
     g_free(ruta);
 }
 
-static void bloqueados_cargar(void) {
-    char *ruta = ruta_de("bloqueados"), *txt = NULL;
-    if (g_file_get_contents(ruta, &txt, NULL, NULL)) {
-        char **lineas = g_strsplit(txt, "\n", -1);
-        for (char **l = lineas; *l; l++) {
-            struct in_addr a;
-            if (inet_pton(AF_INET, g_strstrip(*l), &a) == 1) agregar_a(bloqueados, &nbloqueados, a.s_addr);
-        }
-        g_strfreev(lineas);
-        g_free(txt);
-    }
-    g_free(ruta);
-}
-
-static void bloqueados_guardar(void) {
-    GString *s = g_string_new("");
-    pthread_mutex_lock(&mx);
-    for (int i = 0; i < nbloqueados; i++) {
-        char t[16]; ip_texto(bloqueados[i], t);
-        g_string_append_printf(s, "%s\n", t);
-    }
-    pthread_mutex_unlock(&mx);
-    guardar_archivo("bloqueados", s->str);
-    g_string_free(s, TRUE);
-}
-
 /* Nombres puestos desde el PC, por id del teléfono (o "ip:x.x.x.x" si la app no manda id).
    Se guardan como líneas "clave<TAB>nombre". */
 typedef struct { char clave[24]; char nombre[96]; } Alias;
@@ -210,6 +183,67 @@ static void alias_guardar(void) {
     for (int i = 0; i < nalias; i++) g_string_append_printf(s, "%s\t%s\n", alias[i].clave, alias[i].nombre);
     pthread_mutex_unlock(&mx);
     guardar_archivo("nombres", s->str);
+    g_string_free(s, TRUE);
+}
+
+/* Móviles bloqueados, por la misma clave que los alias: así un teléfono sigue bloqueado
+   aunque el router le cambie la IP, y otro que reciba esa IP no queda bloqueado.
+   Se guardan una por línea; las versiones viejas guardaban solo la IP, que se lee
+   como clave "ip:x.x.x.x". */
+static char bloqueados[MAX_LISTA][24]; static int nbloqueados = 0;
+
+static int bloqueo_de(const char *clave) {
+    for (int i = 0; i < nbloqueados; i++) if (strcmp(bloqueados[i], clave) == 0) return i;
+    return -1;
+}
+static void bloquear(const char *clave) {
+    if (!clave[0] || bloqueo_de(clave) >= 0 || nbloqueados == MAX_LISTA) return;
+    snprintf(bloqueados[nbloqueados++], 24, "%s", clave);
+}
+static void desbloquear_clave(const char *clave) {
+    int i = bloqueo_de(clave);
+    if (i >= 0 && i != --nbloqueados) memcpy(bloqueados[i], bloqueados[nbloqueados], 24);
+}
+
+/* ¿Está bloqueado el móvil con esta clave e IP? Un bloqueo "ip:x.x.x.x" (app sin id o
+   lista vieja) pasa al id del teléfono la primera vez que se lo ve; *cambio queda en 1
+   si hay que guardar. Se llama con mx tomado. */
+static int esta_bloqueado(const char *clave, uint32_t ip, int *cambio) {
+    if (bloqueo_de(clave) >= 0) return 1;
+    char claveIp[24]; clave_de(NULL, ip, claveIp);
+    int j = bloqueo_de(claveIp);
+    if (j < 0) return 0;
+    if (strcmp(clave, claveIp)) {
+        snprintf(bloqueados[j], 24, "%s", clave);
+        const char *a = alias_de(claveIp);
+        if (a && !alias_de(clave)) { char nom[96]; snprintf(nom, sizeof nom, "%s", a); alias_poner(clave, nom); }
+        *cambio = 1;
+    }
+    return 1;
+}
+
+static void bloqueados_cargar(void) {
+    char *ruta = ruta_de("bloqueados"), *txt = NULL;
+    if (g_file_get_contents(ruta, &txt, NULL, NULL)) {
+        char **lineas = g_strsplit(txt, "\n", -1);
+        for (char **l = lineas; *l; l++) {
+            struct in_addr a;
+            char *t = g_strstrip(*l), clave[24];
+            if (inet_pton(AF_INET, t, &a) == 1) { clave_de(NULL, a.s_addr, clave); bloquear(clave); }
+            else bloquear(t);
+        }
+        g_strfreev(lineas);
+        g_free(txt);
+    }
+    g_free(ruta);
+}
+
+static void bloqueados_guardar(void) {
+    GString *s = g_string_new("");
+    pthread_mutex_lock(&mx);
+    for (int i = 0; i < nbloqueados; i++) g_string_append_printf(s, "%s\n", bloqueados[i]);
+    pthread_mutex_unlock(&mx);
+    guardar_archivo("bloqueados", s->str);
     g_string_free(s, TRUE);
 }
 
@@ -372,8 +406,14 @@ static void *hilo_red(void *arg) {
         pthread_mutex_lock(&mx);
         long long ahora = ahora_ms();
         uint32_t ip = de.sin_addr.s_addr;
-        int bloqueado = en_lista(bloqueados, nbloqueados, ip) >= 0;
-        int i = buscar(&de);
+        int i = buscar(&de), guardar = 0, bloqueado = 0;
+        if (b[3] == 'H') {
+            /* Se mira el id del saludo, no la IP: el router puede cambiarla. */
+            Cliente sal; memset(&sal, 0, sizeof sal); leer_saludo(&sal, b, (int)n);
+            char clave[24]; clave_de(sal.id, ip, clave);
+            bloqueado = esta_bloqueado(clave, ip, &guardar);
+            if (bloqueado && i >= 0) { clientes[i] = clientes[--nclientes]; i = -1; }
+        }
         if (b[3] == 'H' && !bloqueado) {
             Cliente *c = NULL;
             if (i >= 0) { c = &clientes[i]; c->visto = ahora; leer_saludo(c, b, (int)n); }
@@ -406,7 +446,7 @@ static void *hilo_red(void *arg) {
             /* "SWXP" + volumen actual: un móvil viejo solo mira los 4 primeros bytes. */
             char r[5] = {'S', 'W', 'X', ok ? 'P' : 'W', (char)g_vol};
             sendto(s, r, ok ? 5 : 4, MSG_DONTWAIT, (struct sockaddr *)&de, sizeof de);
-        } else if (b[3] == 'V' && n >= 5 && i >= 0 && clientes[i].ok && !bloqueado) {
+        } else if (b[3] == 'V' && n >= 5 && i >= 0 && clientes[i].ok) {
             /* "SWXV" + volumen pedido desde el móvil (0..VOL_MAX). */
             int v = (unsigned char)b[4];
             if (v > VOL_MAX) v = VOL_MAX;
@@ -417,7 +457,9 @@ static void *hilo_red(void *arg) {
         } else if (b[3] == 'O' && i >= 0) clientes[i].opus = 1;
         else if (b[3] == 'B' && i >= 0) clientes[i] = clientes[--nclientes];
         pthread_mutex_unlock(&mx);
-        if (b[3] == 'D' && !bloqueado) {
+        if (guardar) { bloqueados_guardar(); alias_guardar(); }
+        /* La búsqueda se contesta a todos: el bloqueo se aplica al saludo, por id. */
+        if (b[3] == 'D') {
             char r[80] = "SWXI";
             if (gethostname(r + 4, sizeof r - 5) != 0) snprintf(r + 4, sizeof r - 4, "PC");
             r[sizeof r - 1] = 0;
@@ -918,9 +960,10 @@ static void al_bloquear(GtkMenuItem *it, gpointer u) {
     if (!si) return;
     pthread_mutex_lock(&mx);
     /* Así la lista de bloqueados sigue mostrando su nombre aunque ya no esté conectado. */
-    char clave[24]; clave_de(NULL, ip, clave);
+    const Cliente *c = cliente_de(ip);
+    char clave[24]; clave_de(c ? c->id : NULL, ip, clave);
     if (nom[0] && !alias_de(clave)) alias_poner(clave, nom);
-    agregar_a(bloqueados, &nbloqueados, ip);
+    bloquear(clave);
     quitar_de(pausados, &npausados, ip);
     for (int i = 0; i < nclientes;)
         if (clientes[i].dir.sin_addr.s_addr == ip) clientes[i] = clientes[--nclientes]; else i++;
@@ -951,9 +994,8 @@ static gboolean pedir_permiso(gpointer u) {
     if (si) {
         if (!permitido(clave) && npermitidos < MAX_LISTA) snprintf(permitidos[npermitidos++], 24, "%s", clave);
     } else {
-        char claveIp[24]; clave_de(NULL, ip, claveIp);
-        if (nom[0] && !alias_de(claveIp)) alias_poner(claveIp, nom);
-        agregar_a(bloqueados, &nbloqueados, ip);
+        if (nom[0] && !alias_de(clave)) alias_poner(clave, nom);
+        bloquear(clave);
         for (int i = 0; i < nclientes;)
             if (clientes[i].dir.sin_addr.s_addr == ip) clientes[i] = clientes[--nclientes]; else i++;
     }
@@ -967,7 +1009,7 @@ static gboolean pedir_permiso(gpointer u) {
 static void al_desbloquear(GtkMenuItem *it, gpointer u) {
     (void)it;
     pthread_mutex_lock(&mx);
-    quitar_de(bloqueados, &nbloqueados, GPOINTER_TO_UINT(u));
+    desbloquear_clave((const char *)u);
     pthread_mutex_unlock(&mx);
     bloqueados_guardar();
     actualizar_estado();
@@ -1015,12 +1057,18 @@ static GtkWidget *menu_dispositivos(void) {
         gtk_menu_shell_append(GTK_MENU_SHELL(m), gtk_separator_menu_item_new());
         GtkWidget *sub = gtk_menu_new();
         for (int j = 0; j < nbloqueados; j++) {
-            char ipt[16], nom[96], t[160];
-            ip_texto(bloqueados[j], ipt);
-            etiqueta(bloqueados[j], nom, sizeof nom);
-            if (nom[0]) snprintf(t, sizeof t, "Desbloquear %s  (%s)", nom, ipt);
-            else snprintf(t, sizeof t, "Desbloquear %s", ipt);
-            item(sub, t, G_CALLBACK(al_desbloquear), bloqueados[j]);
+            const char *nom = alias_de(bloqueados[j]);
+            int esIp = strncmp(bloqueados[j], "ip:", 3) == 0;
+            const char *quien = esIp ? bloqueados[j] + 3 : bloqueados[j];
+            char t[160];
+            if (nom) snprintf(t, sizeof t, "Desbloquear %s  (%s)", nom, quien);
+            else if (esIp) snprintf(t, sizeof t, "Desbloquear %s", quien);
+            else snprintf(t, sizeof t, "Desbloquear teléfono %s", quien);
+            /* La clave va copiada: la lista puede cambiar mientras el menú está abierto. */
+            GtkWidget *it = gtk_menu_item_new_with_label(t);
+            g_signal_connect_data(it, "activate", G_CALLBACK(al_desbloquear), g_strdup(bloqueados[j]),
+                                  (GClosureNotify)(void (*)(void))g_free, 0);
+            gtk_menu_shell_append(GTK_MENU_SHELL(sub), it);
         }
         GtkWidget *it = gtk_menu_item_new_with_label("Bloqueados");
         gtk_menu_item_set_submenu(GTK_MENU_ITEM(it), sub);

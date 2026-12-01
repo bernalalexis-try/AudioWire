@@ -51,11 +51,10 @@ static volatile LONG g_vol = 100;
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
 
-/* Móviles por IP: desactivados (siguen conectados pero no reciben audio, solo
-   durante esta sesión) y bloqueados (se ignoran; se guardan en el registro). */
+/* Móviles desactivados por IP (siguen conectados pero no reciben audio, solo durante
+   esta sesión). Los bloqueados van por clave, más abajo. */
 #define MAX_LISTA 32
 static ULONG pausados[MAX_LISTA]; static int npausados = 0;
-static ULONG bloqueados[MAX_LISTA]; static int nbloqueados = 0;
 typedef struct { ULONG ip; wchar_t nombre[64]; } Nombre;
 static Nombre nombres[MAX_LISTA]; static int nnombres = 0;
 
@@ -90,21 +89,6 @@ static DWORD WINAPI hilo_nombre(LPVOID arg) {
         if (nombres[i].ip == ip) { wcsncpy(nombres[i].nombre, n, 63); nombres[i].nombre[63] = 0; break; }
     LeaveCriticalSection(&cs);
     return 0;
-}
-
-static void bloqueados_cargar(void) {
-    DWORD t = sizeof bloqueados;
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Bloqueados", RRF_RT_REG_BINARY, NULL, bloqueados, &t) == ERROR_SUCCESS)
-        nbloqueados = (int)(t / sizeof bloqueados[0]);
-}
-static void bloqueados_guardar(void) {
-    ULONG copia[MAX_LISTA];
-    EnterCriticalSection(&cs);
-    int n = nbloqueados;
-    memcpy(copia, bloqueados, n * sizeof copia[0]);
-    LeaveCriticalSection(&cs);
-    if (n) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Bloqueados", REG_BINARY, copia, n * sizeof copia[0]);
-    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Bloqueados");
 }
 
 /* Nombres puestos desde el PC, por id del teléfono (o "ip:x.x.x.x" si la app no manda id).
@@ -154,6 +138,68 @@ static void alias_guardar(void) {
     buf[k++] = 0;
     if (n) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Alias", REG_MULTI_SZ, buf, (DWORD)(k * sizeof buf[0]));
     else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Alias");
+}
+
+/* Móviles bloqueados, por la misma clave que los alias: así un teléfono sigue bloqueado
+   aunque el router le cambie la IP, y otro que reciba esa IP no queda bloqueado.
+   Se guardan en el registro ("BloqueadosClaves"); la lista vieja por IP ("Bloqueados")
+   se lee como claves "ip:x.x.x.x". */
+static wchar_t bloqueados[MAX_LISTA][24]; static int nbloqueados = 0;
+
+static int bloqueo_de(const wchar_t *clave) {
+    for (int i = 0; i < nbloqueados; i++) if (wcscmp(bloqueados[i], clave) == 0) return i;
+    return -1;
+}
+static void bloquear(const wchar_t *clave) {
+    if (!clave[0] || bloqueo_de(clave) >= 0 || nbloqueados == MAX_LISTA) return;
+    wcsncpy(bloqueados[nbloqueados], clave, 23); bloqueados[nbloqueados][23] = 0;
+    nbloqueados++;
+}
+static void desbloquear_clave(const wchar_t *clave) {
+    int i = bloqueo_de(clave);
+    if (i >= 0 && i != --nbloqueados) wcscpy(bloqueados[i], bloqueados[nbloqueados]);
+}
+
+/* ¿Está bloqueado el móvil con esta clave e IP? Un bloqueo "ip:x.x.x.x" (app sin id o
+   lista vieja) pasa al id del teléfono la primera vez que se lo ve; *cambio queda en 1
+   si hay que guardar. Se llama dentro de cs. */
+static int esta_bloqueado(const wchar_t *clave, ULONG ip, int *cambio) {
+    if (bloqueo_de(clave) >= 0) return 1;
+    wchar_t claveIp[24]; clave_de(NULL, ip, claveIp);
+    int j = bloqueo_de(claveIp);
+    if (j < 0) return 0;
+    if (wcscmp(clave, claveIp)) {
+        wcscpy(bloqueados[j], clave);
+        const wchar_t *a = alias_de(claveIp);
+        if (a && !alias_de(clave)) { wchar_t nom[48]; wcscpy(nom, a); alias_poner(clave, nom); }
+        *cambio = 1;
+    }
+    return 1;
+}
+
+static void bloqueados_cargar(void) {
+    wchar_t buf[MAX_LISTA * 26]; DWORD t = sizeof buf;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"BloqueadosClaves", RRF_RT_REG_MULTI_SZ, NULL, buf, &t) == ERROR_SUCCESS)
+        for (wchar_t *p = buf; *p; p += wcslen(p) + 1) bloquear(p);
+    ULONG ips[MAX_LISTA]; t = sizeof ips;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Bloqueados", RRF_RT_REG_BINARY, NULL, ips, &t) == ERROR_SUCCESS)
+        for (int i = 0; i < (int)(t / sizeof ips[0]); i++) { wchar_t c[24]; clave_de(NULL, ips[i], c); bloquear(c); }
+}
+
+static void bloqueados_guardar(void) {
+    wchar_t buf[MAX_LISTA * 26]; size_t k = 0;
+    EnterCriticalSection(&cs);
+    for (int i = 0; i < nbloqueados; i++) {
+        size_t l = wcslen(bloqueados[i]);
+        memcpy(buf + k, bloqueados[i], (l + 1) * sizeof buf[0]);
+        k += l + 1;
+    }
+    int n = nbloqueados;
+    LeaveCriticalSection(&cs);
+    buf[k++] = 0;
+    if (n) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"BloqueadosClaves", REG_MULTI_SZ, buf, (DWORD)(k * sizeof buf[0]));
+    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"BloqueadosClaves");
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Bloqueados");  /* ya pasada a claves */
 }
 
 /* Móviles aceptados, por la misma clave que los alias. Un móvil nuevo no recibe audio
@@ -336,8 +382,14 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
         EnterCriticalSection(&cs);
         ULONGLONG ahora = GetTickCount64();
         ULONG ip = de.sin_addr.s_addr;
-        int bloqueado = en_lista(bloqueados, nbloqueados, ip) >= 0;
-        int i = buscar(&de);
+        int i = buscar(&de), guardar = 0, bloqueado = 0;
+        if (b[3] == 'H') {
+            /* Se mira el id del saludo, no la IP: el router puede cambiarla. */
+            Cliente s = {0}; leer_saludo(&s, b, n);
+            wchar_t clave[24]; clave_de(s.id, ip, clave);
+            bloqueado = esta_bloqueado(clave, ip, &guardar);
+            if (bloqueado && i >= 0) { clientes[i] = clientes[--nclientes]; i = -1; }
+        }
         if (b[3] == 'H' && !bloqueado) {
             Cliente *c = NULL;
             if (i >= 0) { c = &clientes[i]; c->visto = ahora; leer_saludo(c, b, n); }
@@ -364,7 +416,7 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
             /* "SWXP" + volumen actual: un móvil viejo solo mira los 4 primeros bytes. */
             char r[5] = {'S', 'W', 'X', ok ? 'P' : 'W', (char)g_vol};
             sendto(s, r, ok ? 5 : 4, 0, (struct sockaddr *)&de, sizeof de);
-        } else if (b[3] == 'V' && n >= 5 && i >= 0 && clientes[i].ok && !bloqueado) {
+        } else if (b[3] == 'V' && n >= 5 && i >= 0 && clientes[i].ok) {
             /* "SWXV" + volumen pedido desde el móvil (0..VOL_MAX). */
             int v = (unsigned char)b[4];
             if (v > VOL_MAX) v = VOL_MAX;
@@ -375,7 +427,9 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
         } else if (b[3] == 'O' && i >= 0) clientes[i].opus = 1;
         else if (b[3] == 'B' && i >= 0) clientes[i] = clientes[--nclientes];
         LeaveCriticalSection(&cs);
-        if (b[3] == 'D' && !bloqueado) {
+        if (guardar) { bloqueados_guardar(); alias_guardar(); }
+        /* La búsqueda se contesta a todos: el bloqueo se aplica al saludo, por id. */
+        if (b[3] == 'D') {
             char r[80] = "SWXI";
             wchar_t nombre[MAX_COMPUTERNAME_LENGTH + 1]; DWORD tn = MAX_COMPUTERNAME_LENGTH + 1;
             if (!GetComputerNameW(nombre, &tn)) wcscpy(nombre, L"PC");
@@ -545,7 +599,8 @@ static int arrastrando = 0;
 #define CMD_SALIR 3
 #define CMD_DISP 100     /* + móvil * 3 + acción (0 activar/desactivar, 1 renombrar, 2 bloquear) */
 #define CMD_DESBLOQ 200  /* + posición en la lista de bloqueados */
-static ULONG menuIPs[MAX_CLIENTES], menuBloq[MAX_LISTA];
+static ULONG menuIPs[MAX_CLIENTES];
+static wchar_t menuBloq[MAX_LISTA][24];
 static int nmenuIPs = 0, nmenuBloq = 0, estadoClic = 0;
 static NOTIFYICONDATAW nid;
 static UINT WM_TASKBAR_CREADA;
@@ -779,12 +834,14 @@ static void menu_dispositivos(HMENU m) {
         AppendMenuW(m, MF_SEPARATOR, 0, NULL);
         HMENU sub = CreatePopupMenu();
         for (int j = 0; j < nbloqueados; j++) {
-            menuBloq[j] = bloqueados[j];
-            wchar_t ipt[16], nom[48], t[96];
-            ip_texto(bloqueados[j], ipt);
-            etiqueta(bloqueados[j], nom, 48);
-            if (nom[0]) swprintf(t, 96, L"Desbloquear %ls  (%ls)", nom, ipt);
-            else swprintf(t, 96, L"Desbloquear %ls", ipt);
+            wcscpy(menuBloq[j], bloqueados[j]);
+            const wchar_t *nom = alias_de(bloqueados[j]);
+            int esIp = wcsncmp(bloqueados[j], L"ip:", 3) == 0;
+            const wchar_t *quien = esIp ? bloqueados[j] + 3 : bloqueados[j];
+            wchar_t t[96];
+            if (nom) swprintf(t, 96, L"Desbloquear %ls  (%ls)", nom, quien);
+            else if (esIp) swprintf(t, 96, L"Desbloquear %ls", quien);
+            else swprintf(t, 96, L"Desbloquear teléfono %ls", quien);
             AppendMenuW(sub, MF_STRING, CMD_DESBLOQ + j, t);
         }
         AppendMenuW(m, MF_POPUP, (UINT_PTR)sub, L"Bloqueados");
@@ -911,9 +968,10 @@ static void dispositivo_accion(HWND h, int k, int accion) {
         if (MessageBoxW(h, msg, L"AudioWire", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
         EnterCriticalSection(&cs);
         /* Así la lista de bloqueados sigue mostrando su nombre aunque ya no esté conectado. */
-        wchar_t clave[24]; clave_de(NULL, ip, clave);
+        const Cliente *c = cliente_de(ip);
+        wchar_t clave[24]; clave_de(c ? c->id : NULL, ip, clave);
         if (nom[0] && !alias_de(clave)) alias_poner(clave, nom);
-        agregar_a(bloqueados, &nbloqueados, ip);
+        bloquear(clave);
         quitar_de(pausados, &npausados, ip);
         for (int i = 0; i < nclientes;)
             if (clientes[i].dir.sin_addr.s_addr == ip) clientes[i] = clientes[--nclientes]; else i++;
@@ -926,7 +984,7 @@ static void dispositivo_accion(HWND h, int k, int accion) {
 
 static void desbloquear(HWND h, int j) {
     EnterCriticalSection(&cs);
-    if (j < nmenuBloq) quitar_de(bloqueados, &nbloqueados, menuBloq[j]);
+    if (j < nmenuBloq) desbloquear_clave(menuBloq[j]);
     LeaveCriticalSection(&cs);
     bloqueados_guardar();
     actualizar_estado(h);
@@ -951,9 +1009,8 @@ static void pedir_permiso(HWND h, ULONG ip) {
             npermitidos++;
         }
     } else {
-        wchar_t claveIp[24]; clave_de(NULL, ip, claveIp);
-        if (nom[0] && !alias_de(claveIp)) alias_poner(claveIp, nom);
-        agregar_a(bloqueados, &nbloqueados, ip);
+        if (nom[0] && !alias_de(clave)) alias_poner(clave, nom);
+        bloquear(clave);
         for (int i = 0; i < nclientes;)
             if (clientes[i].dir.sin_addr.s_addr == ip) clientes[i] = clientes[--nclientes]; else i++;
     }
