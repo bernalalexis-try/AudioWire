@@ -26,6 +26,15 @@ Stream the audio from your Windows or Linux PC to your Android phone over Wi-Fi.
 
 If the connection drops, the phone reconnects on its own.
 
+## Pairing a phone
+
+The first time a phone connects, the PC asks whether to let it listen. If you choose **Sí** (Yes), the PC shows a 6-digit code: type it in the phone app and tap **Emparejar** (Pair). From then on the phone connects by itself and proves who it is with a key that only the two of them know. Copying its ID from the network is no longer enough.
+
+- Pair on a network you trust (for example, your home Wi-Fi).
+- After 5 wrong codes, reconnect to get a new one.
+- Older versions of the app cannot pair: the PC asks on every connection.
+- Audio is not encrypted: on a shared network, someone else could still listen to it.
+
 > The app interface is currently in Spanish.
 
 ## Connected devices

@@ -26,6 +26,15 @@ Envía el audio de tu PC con Windows o Linux a tu móvil Android por Wi-Fi.
 
 Si se corta, el móvil se reconecta solo.
 
+## Emparejar un móvil
+
+La primera vez que un móvil se conecta, el PC pregunta si lo dejas escuchar. Si eliges **Sí**, el PC muestra un código de 6 números: escríbelo en la app del móvil y pulsa **Emparejar**. Desde ahí, el móvil se conecta solo y demuestra que es él con una llave que solo conocen los dos. Copiar su identificación desde la red ya no alcanza.
+
+- Empareja en una red de confianza (por ejemplo, la de tu casa).
+- Si el código se escribe mal 5 veces, hay que volver a conectar para recibir uno nuevo.
+- Con una versión anterior de la app no se puede emparejar: el PC pregunta en cada conexión.
+- El audio viaja sin cifrar: en una red compartida, otra persona podría escucharlo.
+
 ## Dispositivos conectados
 
 En el PC, haz clic en la línea de estado (`● Conectado · 2 móviles ▾`) o abre **Dispositivos** en el menú del ícono de la bandeja. Cada móvil aparece con su nombre y su IP, y tiene estas opciones:

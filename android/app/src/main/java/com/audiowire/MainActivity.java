@@ -42,7 +42,8 @@ public class MainActivity extends Activity {
     private TextView textoEstado, textoBusqueda;
     private LinearLayout listaPcs, filaManual;
     private EditText campoIp;
-    private LinearLayout filaVol;
+    private LinearLayout filaVol, filaCodigo;
+    private EditText campoCodigo;
     private TextView textoVol;
     private SeekBar barraVol;
     private boolean tocandoVol = false;
@@ -90,6 +91,35 @@ public class MainActivity extends Activity {
             }
         });
         layout.addView(boton);
+
+        /* Código de emparejamiento: aparece cuando el PC acepta este móvil por primera vez. */
+        filaCodigo = new LinearLayout(this);
+        filaCodigo.setOrientation(LinearLayout.HORIZONTAL);
+        filaCodigo.setGravity(Gravity.CENTER_VERTICAL);
+        filaCodigo.setPadding(0, dp(12), 0, dp(4));
+        filaCodigo.setVisibility(View.GONE);
+        campoCodigo = new EditText(this);
+        campoCodigo.setHint("Código de 6 números");
+        campoCodigo.setSingleLine(true);
+        campoCodigo.setInputType(InputType.TYPE_CLASS_NUMBER);
+        filaCodigo.addView(campoCodigo, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        Button emparejar = new Button(this);
+        emparejar.setText("Emparejar");
+        emparejar.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                String c = campoCodigo.getText().toString().trim();
+                if (!c.matches("[0-9]{6}")) {
+                    Toast.makeText(MainActivity.this, "El código tiene 6 números", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                AudioService.codigoMal = false;
+                AudioService.codigoIngresado = c;
+                campoCodigo.setText("");
+            }
+        });
+        filaCodigo.addView(emparejar);
+        layout.addView(filaCodigo);
 
         /* Volumen de AudioWire en el PC: solo aparece si el PC lo informa (versiones nuevas). */
         filaVol = new LinearLayout(this);
@@ -351,6 +381,7 @@ public class MainActivity extends Activity {
             boton.setText("Desconectar");
             boton.setVisibility(View.VISIBLE);
             textoBusqueda.setVisibility(View.GONE);
+            filaCodigo.setVisibility(AudioService.pideCodigo ? View.VISIBLE : View.GONE);
             int vol = AudioService.volPc;
             filaVol.setVisibility(vol >= 0 ? View.VISIBLE : View.GONE);
             /* Mientras la mueve (y un rato después) manda la barra, no lo que diga el PC. */
@@ -360,6 +391,7 @@ public class MainActivity extends Activity {
             }
         } else {
             filaVol.setVisibility(View.GONE);
+            filaCodigo.setVisibility(View.GONE);
             iniciarBusqueda();
             intentarAutoConexion();
             if (AudioService.activo) return;

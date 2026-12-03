@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <bcrypt.h>
 #include <shellapi.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -32,8 +33,13 @@ static const PROPERTYKEY G_PKEY_Nombre = {{0xA45C254E,0xDF1C,0x4EFD,{0x80,0x20,0
 static CRITICAL_SECTION cs;
 /* id y nombre llegan en el saludo de las apps nuevas ("SWXH" + id + "\n" + nombre). */
 /* ok: el usuario lo aceptó y recibe audio; mientras no, queda esperando.
-   opus: la app avisó ("SWXO") que sabe decodificar Opus. */
-typedef struct { struct sockaddr_in dir; ULONGLONG visto; char id[17]; wchar_t nombre[48]; int ok, opus; } Cliente;
+   opus: la app avisó ("SWXO") que sabe decodificar Opus.
+   reto: desafío al azar que un móvil emparejado tiene que firmar con su llave ("SWXC"/"SWXR");
+   sinLlave: no supo firmarlo, así que se lo trata como uno nuevo. */
+typedef struct {
+    struct sockaddr_in dir; ULONGLONG visto; char id[17]; wchar_t nombre[48]; int ok, opus;
+    unsigned char reto[16]; int hayReto, sinLlave;
+} Cliente;
 static Cliente clientes[MAX_CLIENTES];
 static int nclientes = 0;
 static SOCKET g_sock = INVALID_SOCKET;
@@ -202,41 +208,142 @@ static void bloqueados_guardar(void) {
     RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Bloqueados");  /* ya pasada a claves */
 }
 
-/* Móviles aceptados, por la misma clave que los alias. Un móvil nuevo no recibe audio
-   hasta que el usuario lo acepta; se guardan en el registro. */
+/* Apps viejas (sin id): se aceptan solo durante esta sesión, por IP, porque no pueden
+   emparejarse. Las nuevas quedan aceptadas por su llave, más abajo. */
 static wchar_t permitidos[MAX_LISTA][24]; static int npermitidos = 0;
 static wchar_t g_preguntando[24] = L"";
+/* Si se cancela la ventana del código, no se vuelve a preguntar por ese móvil enseguida. */
+static wchar_t g_pospuesto[24] = L""; static ULONGLONG g_pospuestoHasta = 0;
 static HWND g_ventana = NULL;
 #define WM_PEDIR (WM_APP + 3)
 #define WM_VOLREMOTO (WM_APP + 4) /* un móvil cambió el volumen (wp = nuevo valor) */
+#define WM_EMPAREJADO (WM_APP + 5) /* terminó el emparejamiento: se cierra la ventana del código */
+#define TITULO_CODIGO L"AudioWire · código"
 
 static int permitido(const wchar_t *clave) {
     for (int i = 0; i < npermitidos; i++) if (wcscmp(permitidos[i], clave) == 0) return 1;
     return 0;
 }
 
-static void permitidos_cargar(void) {
-    wchar_t buf[MAX_LISTA * 26]; DWORD t = sizeof buf;
-    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Permitidos", RRF_RT_REG_MULTI_SZ, NULL, buf, &t) != ERROR_SUCCESS) return;
-    for (wchar_t *p = buf; *p && npermitidos < MAX_LISTA; p += wcslen(p) + 1) {
-        wcsncpy(permitidos[npermitidos], p, 23); permitidos[npermitidos][23] = 0;
-        npermitidos++;
+/* Emparejamiento: la primera vez el PC muestra un código de 6 dígitos y el móvil, con ese
+   código, le manda una llave al azar de 32 bytes ("SWXE"). Después, en cada conexión, el PC
+   le manda un desafío y el móvil lo firma con la llave (HMAC-SHA256). Así no alcanza con
+   copiar el id del saludo, que viaja sin protección. */
+typedef struct { char id[17]; unsigned char sec[32]; } Llave;
+static Llave llaves[MAX_LISTA]; static int nllaves = 0;
+static unsigned char g_idPc[8]; /* para que el móvil sepa qué llave usar con este PC */
+static struct { wchar_t clave[24]; char codigo[7]; unsigned char sal[16]; int activo, listo, intentos; } g_par;
+#define MAX_INTENTOS 5
+
+static void azar(void *p, ULONG n) {
+    if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, (PUCHAR)p, n, BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+        /* No debería pasar; si pasa, no se usa un valor predecible. */
+        MessageBoxW(NULL, L"No se pudieron generar números al azar.", L"AudioWire", MB_ICONERROR);
+        ExitProcess(1);
     }
 }
 
-static void permitidos_guardar(void) {
-    wchar_t buf[MAX_LISTA * 26]; size_t k = 0;
-    EnterCriticalSection(&cs);
-    for (int i = 0; i < npermitidos; i++) {
-        size_t l = wcslen(permitidos[i]);
-        memcpy(buf + k, permitidos[i], (l + 1) * sizeof buf[0]);
-        k += l + 1;
+/* HMAC-SHA256. Devuelve 0 si falla, y entonces nadie queda aceptado. */
+static int hmac(const void *k, ULONG nk, const void *m, ULONG nm, unsigned char out[32]) {
+    BCRYPT_ALG_HANDLE alg; BCRYPT_HASH_HANDLE h; int ok = 0;
+    if (!BCRYPT_SUCCESS(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG))) return 0;
+    if (BCRYPT_SUCCESS(BCryptCreateHash(alg, &h, NULL, 0, (PUCHAR)k, nk, 0))) {
+        ok = BCRYPT_SUCCESS(BCryptHashData(h, (PUCHAR)m, nm, 0)) && BCRYPT_SUCCESS(BCryptFinishHash(h, out, 32, 0));
+        BCryptDestroyHash(h);
     }
-    int n = npermitidos;
+    BCryptCloseAlgorithmProvider(alg, 0);
+    return ok;
+}
+
+/* Compara sin cortar antes, para no dar pistas por el tiempo que tarda. */
+static int iguales(const unsigned char *a, const unsigned char *b, int n) {
+    unsigned char d = 0;
+    for (int i = 0; i < n; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
+/* Llave del emparejamiento: HMAC(código, "AWpar" + sal + id). */
+static int clave_par(const char *codigo, const unsigned char sal[16], const char *id, unsigned char k[32]) {
+    unsigned char m[5 + 16 + 16]; size_t li = strlen(id);
+    memcpy(m, "AWpar", 5); memcpy(m + 5, sal, 16); memcpy(m + 21, id, li);
+    return hmac(codigo, (ULONG)strlen(codigo), m, (ULONG)(21 + li), k);
+}
+
+/* "SWXE" + llave cifrada (llave XOR HMAC(k, "E")) + 16 bytes de HMAC(k, "M" + cifrada). */
+static int abrir_par(const char *codigo, const unsigned char sal[16], const char *id, const unsigned char *p, unsigned char sec[32]) {
+    unsigned char k[32], e[32], m[33], mac[32];
+    if (!clave_par(codigo, sal, id, k)) return 0;
+    m[0] = 'M'; memcpy(m + 1, p, 32);
+    if (!hmac(k, 32, m, 33, mac) || !iguales(mac, p + 32, 16)) return 0;
+    if (!hmac(k, 32, "E", 1, e)) return 0;
+    for (int i = 0; i < 32; i++) sec[i] = p[i] ^ e[i];
+    return 1;
+}
+
+/* "SWXR" + HMAC(llave, "AWres" + id del PC + desafío). */
+static int respuesta_ok(const unsigned char sec[32], const unsigned char reto[16], const unsigned char *r) {
+    unsigned char m[5 + 8 + 16], esp[32];
+    memcpy(m, "AWres", 5); memcpy(m + 5, g_idPc, 8); memcpy(m + 13, reto, 16);
+    return hmac(sec, 32, m, sizeof m, esp) && iguales(esp, r, 32);
+}
+
+static Llave *llave_de(const char *id) {
+    for (int i = 0; i < nllaves; i++) if (strcmp(llaves[i].id, id) == 0) return &llaves[i];
+    return NULL;
+}
+
+static void llave_poner(const char *id, const unsigned char sec[32]) {
+    Llave *l = llave_de(id);
+    if (!l) {
+        if (nllaves == MAX_LISTA) memmove(llaves, llaves + 1, sizeof llaves[0] * --nllaves); /* se olvida la más vieja */
+        l = &llaves[nllaves++];
+        snprintf(l->id, sizeof l->id, "%s", id);
+    }
+    memcpy(l->sec, sec, 32);
+}
+
+static int nibble(wchar_t c) {
+    return c >= L'0' && c <= L'9' ? c - L'0' : c >= L'a' && c <= L'f' ? c - L'a' + 10 : -1;
+}
+
+/* Se guardan en el registro como "id:llave en hex". */
+static void llaves_cargar(void) {
+    wchar_t buf[MAX_LISTA * 84]; DWORD t = sizeof buf;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Llaves", RRF_RT_REG_MULTI_SZ, NULL, buf, &t) == ERROR_SUCCESS)
+        for (wchar_t *p = buf; *p && nllaves < MAX_LISTA; p += wcslen(p) + 1) {
+            wchar_t *dos = wcschr(p, L':');
+            if (!dos || dos - p < 1 || dos - p > 16 || wcslen(dos + 1) != 64) continue;
+            Llave *l = &llaves[nllaves]; int bien = 1;
+            for (int i = 0; i < dos - p; i++) l->id[i] = (char)p[i];
+            l->id[dos - p] = 0;
+            for (int i = 0; i < 32 && bien; i++) {
+                int a = nibble(dos[1 + 2 * i]), b = nibble(dos[2 + 2 * i]);
+                if (a < 0 || b < 0) bien = 0; else l->sec[i] = (unsigned char)(a << 4 | b);
+            }
+            if (bien) nllaves++;
+        }
+    DWORD tid = sizeof g_idPc;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"IdPc", RRF_RT_REG_BINARY, NULL, g_idPc, &tid) != ERROR_SUCCESS
+        || tid != sizeof g_idPc) {
+        azar(g_idPc, sizeof g_idPc);
+        RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"IdPc", REG_BINARY, g_idPc, sizeof g_idPc);
+    }
+}
+
+static void llaves_guardar(void) {
+    wchar_t buf[MAX_LISTA * 84]; size_t k = 0;
+    EnterCriticalSection(&cs);
+    for (int i = 0; i < nllaves; i++) {
+        k += (size_t)swprintf(buf + k, 20, L"%hs:", llaves[i].id);
+        for (int j = 0; j < 32; j++) k += (size_t)swprintf(buf + k, 3, L"%02x", llaves[i].sec[j]);
+        buf[k++] = 0;
+    }
+    int n = nllaves;
     LeaveCriticalSection(&cs);
     buf[k++] = 0;
-    if (n) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Permitidos", REG_MULTI_SZ, buf, (DWORD)(k * sizeof buf[0]));
-    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Permitidos");
+    if (n) RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Llaves", REG_MULTI_SZ, buf, (DWORD)(k * sizeof buf[0]));
+    else RegDeleteKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"Llaves");
+    SecureZeroMemory(buf, sizeof buf);
 }
 
 /* id y nombre del saludo de una app nueva; una vieja manda solo "SWXH". */
@@ -382,7 +489,7 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
         EnterCriticalSection(&cs);
         ULONGLONG ahora = GetTickCount64();
         ULONG ip = de.sin_addr.s_addr;
-        int i = buscar(&de), guardar = 0, bloqueado = 0;
+        int i = buscar(&de), guardar = 0, bloqueado = 0, guardarLlaves = 0;
         if (b[3] == 'H') {
             /* Se mira el id del saludo, no la IP: el router puede cambiarla. */
             Cliente s = {0}; leer_saludo(&s, b, n);
@@ -395,7 +502,8 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
             if (i >= 0) { c = &clientes[i]; c->visto = ahora; leer_saludo(c, b, n); }
             else if (nclientes < MAX_CLIENTES) {
                 c = &clientes[nclientes++];
-                c->dir = de; c->visto = ahora; c->id[0] = 0; c->nombre[0] = 0; c->opus = 0;
+                memset(c, 0, sizeof *c);
+                c->dir = de; c->visto = ahora;
                 leer_saludo(c, b, n);
                 if (!nombre_de(ip) && nnombres < MAX_LISTA) {
                     nombres[nnombres].ip = ip; nombres[nnombres].nombre[0] = 0; nnombres++;
@@ -403,19 +511,62 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
                     if (t) CloseHandle(t);
                 }
             }
-            int ok = 1;
+            /* "SWXP" + volumen: aceptado (un móvil viejo solo mira los 4 primeros bytes).
+               "SWXW": esperando que lo acepten en el PC.
+               "SWXC" + id del PC + desafío: emparejado, tiene que firmarlo.
+               "SWXK" + id del PC + sal: aceptado, falta que escriban el código en el móvil. */
+            unsigned char r[4 + 8 + 16] = {'S', 'W', 'X', 'W'}; int nr = 4;
             if (c) {
                 wchar_t clave[24]; clave_de(c->id, ip, clave);
-                c->ok = ok = permitido(clave);
-                /* Se pregunta por un móvil a la vez; los demás esperan su turno. */
-                if (!ok && !g_preguntando[0] && g_ventana) {
+                Llave *ll = c->id[0] ? llave_de(c->id) : NULL;
+                if (!c->ok && !c->id[0]) c->ok = permitido(clave);
+                if (c->ok) { r[3] = 'P'; r[4] = (unsigned char)g_vol; nr = 5; }
+                else if (ll && !c->sinLlave) {
+                    if (!c->hayReto) { azar(c->reto, 16); c->hayReto = 1; }
+                    r[3] = 'C'; memcpy(r + 4, g_idPc, 8); memcpy(r + 12, c->reto, 16); nr = 28;
+                } else if (g_par.activo && wcscmp(g_par.clave, clave) == 0) {
+                    r[3] = 'K'; memcpy(r + 4, g_idPc, 8); memcpy(r + 12, g_par.sal, 16); nr = 28;
+                } else if (!g_preguntando[0] && g_ventana
+                           && !(wcscmp(g_pospuesto, clave) == 0 && ahora < g_pospuestoHasta)) {
+                    /* Se pregunta por un móvil a la vez; los demás esperan su turno. */
                     wcscpy(g_preguntando, clave);
                     PostMessageW(g_ventana, WM_PEDIR, 0, (LPARAM)ip);
                 }
             }
-            /* "SWXP" + volumen actual: un móvil viejo solo mira los 4 primeros bytes. */
-            char r[5] = {'S', 'W', 'X', ok ? 'P' : 'W', (char)g_vol};
-            sendto(s, r, ok ? 5 : 4, 0, (struct sockaddr *)&de, sizeof de);
+            sendto(s, (const char *)r, nr, 0, (struct sockaddr *)&de, sizeof de);
+        } else if (b[3] == 'R' && n >= 36 && i >= 0 && clientes[i].hayReto && !clientes[i].ok) {
+            /* Respuesta al desafío: si la firma está bien, recibe audio; si no, se lo trata
+               como un móvil nuevo (se pregunta y se empareja de nuevo). */
+            Cliente *c = &clientes[i];
+            Llave *ll = llave_de(c->id);
+            c->hayReto = 0;
+            if (ll && respuesta_ok(ll->sec, c->reto, (const unsigned char *)b + 4)) {
+                c->ok = 1;
+                char r[5] = {'S', 'W', 'X', 'P', (char)g_vol};
+                sendto(s, r, 5, 0, (struct sockaddr *)&de, sizeof de);
+            } else c->sinLlave = 1;
+        } else if (b[3] == 'N' && i >= 0 && !clientes[i].ok) {
+            clientes[i].sinLlave = 1; /* el móvil perdió su llave para este PC */
+        } else if (b[3] == 'E' && n >= 52 && i >= 0 && g_par.activo && clientes[i].id[0]) {
+            /* El móvil escribió el código: trae su llave cifrada con él. */
+            Cliente *c = &clientes[i];
+            wchar_t clave[24]; clave_de(c->id, ip, clave);
+            if (wcscmp(clave, g_par.clave) == 0) {
+                unsigned char sec[32];
+                if (abrir_par(g_par.codigo, g_par.sal, c->id, (const unsigned char *)b + 4, sec)) {
+                    llave_poner(c->id, sec);
+                    SecureZeroMemory(sec, sizeof sec);
+                    c->ok = 1; c->sinLlave = 0; c->hayReto = 0;
+                    g_par.activo = 0; g_par.listo = 1; guardarLlaves = 1;
+                    char r[5] = {'S', 'W', 'X', 'P', (char)g_vol};
+                    sendto(s, r, 5, 0, (struct sockaddr *)&de, sizeof de);
+                } else {
+                    /* Código equivocado: pocos intentos, para que no se pueda adivinar probando. */
+                    sendto(s, "SWXF", 4, 0, (struct sockaddr *)&de, sizeof de);
+                    if (++g_par.intentos >= MAX_INTENTOS) g_par.activo = 0;
+                }
+                if (!g_par.activo && g_ventana) PostMessageW(g_ventana, WM_EMPAREJADO, 0, 0);
+            }
         } else if (b[3] == 'V' && n >= 5 && i >= 0 && clientes[i].ok) {
             /* "SWXV" + volumen pedido desde el móvil (0..VOL_MAX). */
             int v = (unsigned char)b[4];
@@ -428,6 +579,7 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
         else if (b[3] == 'B' && i >= 0) clientes[i] = clientes[--nclientes];
         LeaveCriticalSection(&cs);
         if (guardar) { bloqueados_guardar(); alias_guardar(); }
+        if (guardarLlaves) llaves_guardar();
         /* La búsqueda se contesta a todos: el bloqueo se aplica al saludo, por id. */
         if (b[3] == 'D') {
             char r[80] = "SWXI";
@@ -990,7 +1142,35 @@ static void desbloquear(HWND h, int j) {
     actualizar_estado(h);
 }
 
-/* Un móvil nuevo pidió audio: se acepta una vez y queda recordado; si no, queda bloqueado. */
+/* Muestra el código hasta que el móvil lo escribe bien (la ventana se cierra sola) o se
+   cancela. Devuelve 1 si quedó emparejado. */
+static int emparejar(HWND h, const wchar_t *clave, const wchar_t *quien) {
+    unsigned int x; wchar_t msg[320], cod[7];
+    EnterCriticalSection(&cs);
+    azar(&x, sizeof x);
+    snprintf(g_par.codigo, sizeof g_par.codigo, "%06u", x % 1000000u);
+    azar(g_par.sal, sizeof g_par.sal);
+    wcscpy(g_par.clave, clave);
+    g_par.intentos = 0; g_par.listo = 0; g_par.activo = 1;
+    for (int i = 0; i < 7; i++) cod[i] = (wchar_t)g_par.codigo[i];
+    LeaveCriticalSection(&cs);
+    swprintf(msg, 320, L"Escribí este código en AudioWire, en %ls:\n\n%ls\n\n"
+             L"Esta ventana se cierra sola cuando quede emparejado.", quien, cod);
+    MessageBoxW(h, msg, TITULO_CODIGO, MB_OKCANCEL | MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+    EnterCriticalSection(&cs);
+    int listo = g_par.listo, intentos = g_par.intentos;
+    g_par.activo = 0;
+    SecureZeroMemory(g_par.codigo, sizeof g_par.codigo);
+    if (!listo) { wcscpy(g_pospuesto, clave); g_pospuestoHasta = GetTickCount64() + 60000; }
+    LeaveCriticalSection(&cs);
+    if (!listo && intentos >= MAX_INTENTOS)
+        MessageBoxW(h, L"El código se escribió mal demasiadas veces. Volvé a conectar el móvil para probar con uno nuevo.",
+                    L"AudioWire", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+    return listo;
+}
+
+/* Un móvil nuevo pidió audio: si se acepta, se empareja con un código y queda recordado;
+   si no, queda bloqueado. Las apps viejas (sin id) solo se aceptan por esta sesión. */
 static void pedir_permiso(HWND h, ULONG ip) {
     wchar_t clave[24], nom[48], ipt[16], quien[96], msg[260];
     EnterCriticalSection(&cs);
@@ -1002,6 +1182,14 @@ static void pedir_permiso(HWND h, ULONG ip) {
     if (nom[0]) swprintf(quien, 96, L"%ls (%ls)", nom, ipt); else wcscpy(quien, ipt);
     swprintf(msg, 260, L"¿Dejar que %ls escuche el audio de esta PC?\n\nSi no lo conocés, elegí No y queda bloqueado.", quien);
     int si = MessageBoxW(h, msg, L"AudioWire", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) == IDYES;
+    if (si && wcsncmp(clave, L"ip:", 3) != 0) {
+        emparejar(h, clave, quien);
+        EnterCriticalSection(&cs);
+        g_preguntando[0] = 0;
+        LeaveCriticalSection(&cs);
+        actualizar_estado(h);
+        return;
+    }
     EnterCriticalSection(&cs);
     if (si) {
         if (!permitido(clave) && npermitidos < MAX_LISTA) {
@@ -1016,7 +1204,7 @@ static void pedir_permiso(HWND h, ULONG ip) {
     }
     g_preguntando[0] = 0;
     LeaveCriticalSection(&cs);
-    if (si) permitidos_guardar(); else { bloqueados_guardar(); alias_guardar(); }
+    if (!si) { bloqueados_guardar(); alias_guardar(); }
     actualizar_estado(h);
 }
 
@@ -1201,6 +1389,12 @@ static LRESULT CALLBACK ventana(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PEDIR:
         pedir_permiso(h, (ULONG)lp);
         return 0;
+    case WM_EMPAREJADO: {
+        /* Llega mientras la ventana del código está abierta (su bucle sigue atendiendo esta). */
+        HWND d = FindWindowW(L"#32770", TITULO_CODIGO);
+        if (d) PostMessageW(d, WM_COMMAND, IDOK, 0);
+        return 0;
+    }
     case WM_VOLREMOTO:
         vol_guardar();
         InvalidateRect(h, NULL, FALSE);
@@ -1246,7 +1440,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     InitializeCriticalSection(&cs);
     bloqueados_cargar();
     alias_cargar();
-    permitidos_cargar();
+    llaves_cargar();
     timeBeginPeriod(1);
     CreateThread(NULL, 0, hilo_red, NULL, 0, NULL);
     CreateThread(NULL, 0, hilo_captura, NULL, 0, NULL);

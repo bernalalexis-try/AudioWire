@@ -32,7 +32,13 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
+import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicBoolean;
+
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 import java.util.concurrent.atomic.AtomicInteger;
 
 public class AudioService extends Service {
@@ -52,6 +58,13 @@ public class AudioService extends Service {
     public static volatile int volPc = -1;
     /* Volumen que la pantalla pide mandar al PC, o -1 si no hay nada pendiente. */
     public static final AtomicInteger volPedido = new AtomicInteger(-1);
+    /* Emparejamiento: el PC aceptó este móvil y espera el código que muestra en pantalla.
+       La pantalla deja el código escrito en codigoIngresado; codigoMal avisa si el PC lo rechazó. */
+    public static volatile boolean pideCodigo = false;
+    public static volatile boolean codigoMal = false;
+    public static volatile String codigoIngresado = null;
+
+    private static final SecureRandom AZAR = new SecureRandom();
 
     private AtomicBoolean vivo;
     private Thread hilo;
@@ -169,12 +182,94 @@ public class AudioService extends Service {
 
     /* "SWXH" + id del teléfono + "\n" + nombre. Cabe en 64 bytes, que es lo que lee el PC
        (uno viejo descarta un saludo más largo); un PC viejo ignora lo que sigue a "SWXH". */
-    private byte[] saludo() {
+    private String idTelefono() {
         String id = null;
         try { id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID); }
         catch (RuntimeException ignored) { }
         if (id == null) id = "";
         if (id.length() > 16) id = id.substring(0, 16);
+        return id;
+    }
+
+    /* Mismo id que lee el PC: solo letras y números. */
+    private String idComoLoVeElPc() {
+        StringBuilder b = new StringBuilder();
+        for (char c : idTelefono().toCharArray())
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) b.append(c);
+        return b.toString();
+    }
+
+    private static byte[] hmac(byte[] clave, byte[]... partes) throws GeneralSecurityException {
+        Mac m = Mac.getInstance("HmacSHA256");
+        m.init(new SecretKeySpec(clave, "HmacSHA256"));
+        for (byte[] p : partes) m.update(p);
+        return m.doFinal();
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder s = new StringBuilder();
+        for (byte x : b) s.append(String.format("%02x", x & 0xFF));
+        return s.toString();
+    }
+
+    private static byte[] deHex(String h) {
+        if (h == null || h.length() != 64) return null;
+        byte[] b = new byte[32];
+        for (int i = 0; i < 32; i++) {
+            int a = Character.digit(h.charAt(2 * i), 16), c = Character.digit(h.charAt(2 * i + 1), 16);
+            if (a < 0 || c < 0) return null;
+            b[i] = (byte) (a << 4 | c);
+        }
+        return b;
+    }
+
+    /* La llave que este móvil comparte con cada PC, por el id que manda el PC. */
+    private byte[] llave(byte[] idPc) {
+        return deHex(getSharedPreferences("llaves", MODE_PRIVATE).getString(hex(idPc), null));
+    }
+
+    /* "SWXR" + HMAC(llave, "AWres" + id del PC + desafío); "SWXN" si no hay llave para este PC. */
+    private byte[] responderReto(byte[] idPc, byte[] reto) {
+        byte[] k = llave(idPc);
+        if (k == null) return new byte[] {'S', 'W', 'X', 'N'};
+        try {
+            byte[] firma = hmac(k, "AWres".getBytes(StandardCharsets.US_ASCII), idPc, reto);
+            byte[] out = new byte[36];
+            out[0] = 'S'; out[1] = 'W'; out[2] = 'X'; out[3] = 'R';
+            System.arraycopy(firma, 0, out, 4, 32);
+            return out;
+        } catch (GeneralSecurityException e) {
+            return null;
+        }
+    }
+
+    /* Primera vez con un PC: se crea una llave al azar y se le manda cifrada con el código.
+       "SWXE" + llave XOR HMAC(k, "E") + 16 bytes de HMAC(k, "M" + cifrada),
+       con k = HMAC(código, "AWpar" + sal + id). */
+    private byte[] emparejar(String codigo, byte[] idPc, byte[] sal) {
+        try {
+            byte[] k = hmac(codigo.getBytes(StandardCharsets.US_ASCII), "AWpar".getBytes(StandardCharsets.US_ASCII),
+                    sal, idComoLoVeElPc().getBytes(StandardCharsets.US_ASCII));
+            byte[] llave = new byte[32];
+            AZAR.nextBytes(llave);
+            byte[] e = hmac(k, new byte[] {'E'});
+            byte[] cifrada = new byte[32];
+            for (int i = 0; i < 32; i++) cifrada[i] = (byte) (llave[i] ^ e[i]);
+            byte[] mac = hmac(k, new byte[] {'M'}, cifrada);
+            byte[] out = new byte[52];
+            out[0] = 'S'; out[1] = 'W'; out[2] = 'X'; out[3] = 'E';
+            System.arraycopy(cifrada, 0, out, 4, 32);
+            System.arraycopy(mac, 0, out, 36, 16);
+            getSharedPreferences("llaves", MODE_PRIVATE).edit().putString(hex(idPc), hex(llave)).apply();
+            Arrays.fill(llave, (byte) 0);
+            return out;
+        } catch (GeneralSecurityException e) {
+            return null;
+        }
+    }
+
+    private byte[] saludo() {
+        String id = idTelefono();
         byte[] cab = ("SWXH" + id + "\n").getBytes(StandardCharsets.US_ASCII);
         String nombre = nombreDispositivo();
         byte[] nb = nombre.getBytes(StandardCharsets.UTF_8);
@@ -306,6 +401,10 @@ public class AudioService extends Service {
             long ultimoHola = 0, ultimaRespuesta = 0, ultimoAudio = 0, ultimoEstado = 0, ultimaEspera = 0;
             int rate = 0, canales = 0, seqEsperado = 0, escritos = 0, capacidad = 0;
             boolean haySeq = false;
+            byte[] idPcPar = null, salPar = null; /* de "SWXK": con qué PC y sal emparejar */
+            pideCodigo = false;
+            codigoMal = false;
+            codigoIngresado = null;
 
             while (vivo.get()) {
                 long ahora = SystemClock.elapsedRealtime();
@@ -315,6 +414,16 @@ public class AudioService extends Service {
                         if (conOpus != null) s.send(conOpus);
                     } catch (IOException ignored) { }
                     ultimoHola = ahora;
+                }
+                String cod = codigoIngresado;
+                if (cod != null) {
+                    codigoIngresado = null;
+                    byte[] e = idPcPar != null ? emparejar(cod, idPcPar, salPar) : null;
+                    if (e != null) {
+                        try {
+                            s.send(new DatagramPacket(e, e.length, dir, PUERTO));
+                        } catch (IOException ignored) { }
+                    }
                 }
                 int v = volPedido.getAndSet(-1);
                 if (v >= 0) {
@@ -327,6 +436,9 @@ public class AudioService extends Service {
                     ultimoEstado = ahora;
                     if (ultimaRespuesta == 0) estado = "Conectando a " + quien + "…";
                     else if (ahora - ultimaRespuesta > 3000) estado = "Sin respuesta de " + quien + ". Reintentando…";
+                    else if (pideCodigo) estado = codigoMal
+                            ? "Código incorrecto. Prueba de nuevo con el que muestra " + quien + "."
+                            : "Escribe el código que muestra " + quien + " para emparejar este móvil.";
                     else if (ahora - ultimaEspera < 3000) estado = "Esperando que aceptes este móvil en " + quien + "…";
                     else if (ahora - ultimoAudio < 1000) estado = "Reproduciendo desde " + quien;
                     else estado = "Conectado a " + quien + " · sin sonido";
@@ -344,7 +456,35 @@ public class AudioService extends Service {
                 if (!dir.equals(p.getAddress())) continue;
                 int n = p.getLength();
                 if (n < 4 || buf[0] != 'S' || buf[1] != 'W') continue;
+                if (buf[2] == 'X' && buf[3] == 'C' && n >= 28) {
+                    /* Desafío de un PC emparejado: se firma con la llave de ese PC. */
+                    ultimaRespuesta = ahora;
+                    pideCodigo = false;
+                    byte[] r = responderReto(Arrays.copyOfRange(buf, 4, 12), Arrays.copyOfRange(buf, 12, 28));
+                    if (r != null) {
+                        try {
+                            s.send(new DatagramPacket(r, r.length, dir, PUERTO));
+                        } catch (IOException ignored) { }
+                    }
+                    continue;
+                }
+                if (buf[2] == 'X' && buf[3] == 'K' && n >= 28) {
+                    /* El PC aceptó este móvil y muestra un código para emparejar. */
+                    ultimaRespuesta = ahora;
+                    ultimaEspera = ahora;
+                    idPcPar = Arrays.copyOfRange(buf, 4, 12);
+                    salPar = Arrays.copyOfRange(buf, 12, 28);
+                    pideCodigo = true;
+                    continue;
+                }
+                if (buf[2] == 'X' && buf[3] == 'F') {
+                    ultimaRespuesta = ahora;
+                    codigoMal = true;
+                    continue;
+                }
                 if (buf[2] == 'X' && buf[3] == 'P') {
+                    pideCodigo = false;
+                    codigoMal = false;
                     ultimaRespuesta = ahora;
                     ultimaEspera = 0;
                     /* Un PC nuevo agrega su volumen; uno viejo manda solo "SWXP". */
@@ -352,6 +492,7 @@ public class AudioService extends Service {
                     continue;
                 }
                 if (buf[2] == 'X' && buf[3] == 'W') {
+                    pideCodigo = false;
                     ultimaRespuesta = ahora;
                     ultimaEspera = ahora;
                     continue;

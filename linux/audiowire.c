@@ -8,6 +8,9 @@
 #include <netinet/in.h>
 #include <netdb.h>
 #include <sys/socket.h>
+#include <sys/random.h>
+#include <sys/stat.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -54,8 +57,13 @@ static gboolean vol_remoto(gpointer p);
 static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 /* id y nombre llegan en el saludo de las apps nuevas ("SWXH" + id + "\n" + nombre). */
 /* ok: el usuario lo aceptó y recibe audio; mientras no, queda esperando.
-   opus: la app avisó ("SWXO") que sabe decodificar Opus. */
-typedef struct { struct sockaddr_in dir; long long visto; char id[17]; char nombre[96]; int ok, opus; } Cliente;
+   opus: la app avisó ("SWXO") que sabe decodificar Opus.
+   reto: desafío al azar que un móvil emparejado tiene que firmar con su llave ("SWXC"/"SWXR");
+   sinLlave: no supo firmarlo, así que se lo trata como uno nuevo. */
+typedef struct {
+    struct sockaddr_in dir; long long visto; char id[17]; char nombre[96]; int ok, opus;
+    unsigned char reto[16]; int hayReto, sinLlave;
+} Cliente;
 static Cliente clientes[MAX_CLIENTES];
 static int nclientes = 0;
 static int g_sock = -1;
@@ -247,40 +255,174 @@ static void bloqueados_guardar(void) {
     g_string_free(s, TRUE);
 }
 
-/* Móviles aceptados, por la misma clave que los alias. Un móvil nuevo no recibe audio
-   hasta que el usuario lo acepta; se guardan en la configuración. */
+/* Apps viejas (sin id): se aceptan solo durante esta sesión, por IP, porque no pueden
+   emparejarse. Las nuevas quedan aceptadas por su llave, más abajo. */
 static char permitidos[MAX_LISTA][24]; static int npermitidos = 0;
 static char g_preguntando[24] = "";
+/* Si se cancela la ventana del código, no se vuelve a preguntar por ese móvil enseguida. */
+static char g_pospuesto[24] = ""; static long long g_pospuestoHasta = 0;
 
 static int permitido(const char *clave) {
     for (int i = 0; i < npermitidos; i++) if (strcmp(permitidos[i], clave) == 0) return 1;
     return 0;
 }
 
-static void permitidos_cargar(void) {
-    char *ruta = ruta_de("permitidos"), *txt = NULL;
+/* Emparejamiento: la primera vez el PC muestra un código de 6 dígitos y el móvil, con ese
+   código, le manda una llave al azar de 32 bytes ("SWXE"). Después, en cada conexión, el PC
+   le manda un desafío y el móvil lo firma con la llave (HMAC-SHA256). Así no alcanza con
+   copiar el id del saludo, que viaja sin protección. */
+typedef struct { char id[17]; unsigned char sec[32]; } Llave;
+static Llave llaves[MAX_LISTA]; static int nllaves = 0;
+static unsigned char g_idPc[8]; /* para que el móvil sepa qué llave usar con este PC */
+static struct { char clave[24]; char codigo[7]; unsigned char sal[16]; int activo, listo, intentos; } g_par;
+static GtkWidget *g_dlgCodigo = NULL;
+#define MAX_INTENTOS 5
+
+static void azar(void *p, size_t n) {
+    unsigned char *q = p;
+    while (n) {
+        ssize_t r = getrandom(q, n, 0);
+        if (r < 0) { perror("getrandom"); exit(1); } /* nunca un valor predecible */
+        q += r; n -= (size_t)r;
+    }
+}
+
+/* HMAC-SHA256 con GLib. */
+static int hmac(const void *k, size_t nk, const void *m, size_t nm, unsigned char out[32]) {
+    GHmac *h = g_hmac_new(G_CHECKSUM_SHA256, k, nk);
+    if (!h) return 0;
+    g_hmac_update(h, m, (gssize)nm);
+    gsize n = 32;
+    g_hmac_get_digest(h, out, &n);
+    g_hmac_unref(h);
+    return n == 32;
+}
+
+/* Compara sin cortar antes, para no dar pistas por el tiempo que tarda. */
+static int iguales(const unsigned char *a, const unsigned char *b, int n) {
+    unsigned char d = 0;
+    for (int i = 0; i < n; i++) d |= a[i] ^ b[i];
+    return d == 0;
+}
+
+/* Llave del emparejamiento: HMAC(código, "AWpar" + sal + id). */
+static int clave_par(const char *codigo, const unsigned char sal[16], const char *id, unsigned char k[32]) {
+    unsigned char m[5 + 16 + 16]; size_t li = strlen(id);
+    memcpy(m, "AWpar", 5); memcpy(m + 5, sal, 16); memcpy(m + 21, id, li);
+    return hmac(codigo, strlen(codigo), m, 21 + li, k);
+}
+
+/* "SWXE" + llave cifrada (llave XOR HMAC(k, "E")) + 16 bytes de HMAC(k, "M" + cifrada). */
+static int abrir_par(const char *codigo, const unsigned char sal[16], const char *id, const unsigned char *p, unsigned char sec[32]) {
+    unsigned char k[32], e[32], m[33], mac[32];
+    if (!clave_par(codigo, sal, id, k)) return 0;
+    m[0] = 'M'; memcpy(m + 1, p, 32);
+    if (!hmac(k, 32, m, 33, mac) || !iguales(mac, p + 32, 16)) return 0;
+    if (!hmac(k, 32, "E", 1, e)) return 0;
+    for (int i = 0; i < 32; i++) sec[i] = p[i] ^ e[i];
+    return 1;
+}
+
+/* "SWXR" + HMAC(llave, "AWres" + id del PC + desafío). */
+static int respuesta_ok(const unsigned char sec[32], const unsigned char reto[16], const unsigned char *r) {
+    unsigned char m[5 + 8 + 16], esp[32];
+    memcpy(m, "AWres", 5); memcpy(m + 5, g_idPc, 8); memcpy(m + 13, reto, 16);
+    return hmac(sec, 32, m, sizeof m, esp) && iguales(esp, r, 32);
+}
+
+static Llave *llave_de(const char *id) {
+    for (int i = 0; i < nllaves; i++) if (strcmp(llaves[i].id, id) == 0) return &llaves[i];
+    return NULL;
+}
+
+static void llave_poner(const char *id, const unsigned char sec[32]) {
+    Llave *l = llave_de(id);
+    if (!l) {
+        if (nllaves == MAX_LISTA) memmove(llaves, llaves + 1, sizeof llaves[0] * --nllaves); /* se olvida la más vieja */
+        l = &llaves[nllaves++];
+        snprintf(l->id, sizeof l->id, "%s", id);
+    }
+    memcpy(l->sec, sec, 32);
+}
+
+static int nibble(char c) {
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* Archivo "llaves" (solo lo lee el usuario): líneas "id:llave en hex". */
+static void llaves_cargar(void) {
+    char *ruta = ruta_de("llaves"), *txt = NULL;
     if (g_file_get_contents(ruta, &txt, NULL, NULL)) {
         char **lineas = g_strsplit(txt, "\n", -1);
-        for (char **l = lineas; *l && npermitidos < MAX_LISTA; l++) {
+        for (char **l = lineas; *l && nllaves < MAX_LISTA; l++) {
             g_strstrip(*l);
-            if ((*l)[0]) snprintf(permitidos[npermitidos++], 24, "%s", *l);
+            char *dos = strchr(*l, ':');
+            if (!dos || dos - *l < 1 || dos - *l > 16 || strlen(dos + 1) != 64) continue;
+            Llave *ll = &llaves[nllaves]; int bien = 1;
+            snprintf(ll->id, sizeof ll->id, "%.*s", (int)(dos - *l), *l);
+            for (int i = 0; i < 32 && bien; i++) {
+                int a = nibble(dos[1 + 2 * i]), b = nibble(dos[2 + 2 * i]);
+                if (a < 0 || b < 0) bien = 0; else ll->sec[i] = (unsigned char)(a << 4 | b);
+            }
+            if (bien) nllaves++;
         }
         g_strfreev(lineas);
         g_free(txt);
     }
     g_free(ruta);
+    ruta = ruta_de("id_pc"); txt = NULL;
+    int bien = 0;
+    if (g_file_get_contents(ruta, &txt, NULL, NULL) && strlen(g_strstrip(txt)) == 16) {
+        bien = 1;
+        for (int i = 0; i < 8 && bien; i++) {
+            int a = nibble(txt[2 * i]), b = nibble(txt[2 * i + 1]);
+            if (a < 0 || b < 0) bien = 0; else g_idPc[i] = (unsigned char)(a << 4 | b);
+        }
+    }
+    g_free(txt);
+    g_free(ruta);
+    if (!bien) {
+        char h[17];
+        azar(g_idPc, sizeof g_idPc);
+        for (int i = 0; i < 8; i++) snprintf(h + 2 * i, 3, "%02x", g_idPc[i]);
+        guardar_archivo("id_pc", h);
+    }
 }
 
-static void permitidos_guardar(void) {
+static void llaves_guardar(void) {
     GString *s = g_string_new("");
     pthread_mutex_lock(&mx);
-    for (int i = 0; i < npermitidos; i++) g_string_append_printf(s, "%s\n", permitidos[i]);
+    for (int i = 0; i < nllaves; i++) {
+        g_string_append_printf(s, "%s:", llaves[i].id);
+        for (int j = 0; j < 32; j++) g_string_append_printf(s, "%02x", llaves[i].sec[j]);
+        g_string_append_c(s, '\n');
+    }
     pthread_mutex_unlock(&mx);
-    guardar_archivo("permitidos", s->str);
+    char *ruta = ruta_de("llaves"), *dir = g_path_get_dirname(ruta);
+    g_mkdir_with_parents(dir, 0700);
+    if (s->len) {
+        /* Se crea ya con permisos 600 para que otros usuarios no puedan leer las llaves. */
+        int fd = g_open(ruta, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0) {
+            fchmod(fd, 0600);
+            if (write(fd, s->str, s->len) != (ssize_t)s->len) perror("llaves");
+            close(fd);
+        }
+    } else g_remove(ruta);
+    g_free(dir);
+    g_free(ruta);
+    memset(s->str, 0, s->len);
     g_string_free(s, TRUE);
 }
 
 static gboolean pedir_permiso(gpointer u);
+
+/* Terminó el emparejamiento (bien, o con demasiados intentos): se cierra la ventana del código. */
+static gboolean cerrar_codigo(gpointer u) {
+    (void)u;
+    if (g_dlgCodigo) gtk_dialog_response(GTK_DIALOG(g_dlgCodigo), GTK_RESPONSE_OK);
+    return G_SOURCE_REMOVE;
+}
 
 /* id y nombre del saludo de una app nueva; una vieja manda solo "SWXH". */
 static void leer_saludo(Cliente *c, const char *b, int n) {
@@ -406,7 +548,7 @@ static void *hilo_red(void *arg) {
         pthread_mutex_lock(&mx);
         long long ahora = ahora_ms();
         uint32_t ip = de.sin_addr.s_addr;
-        int i = buscar(&de), guardar = 0, bloqueado = 0;
+        int i = buscar(&de), guardar = 0, bloqueado = 0, guardarLlaves = 0, cerrarCodigo = 0;
         if (b[3] == 'H') {
             /* Se mira el id del saludo, no la IP: el router puede cambiarla. */
             Cliente sal; memset(&sal, 0, sizeof sal); leer_saludo(&sal, b, (int)n);
@@ -419,11 +561,9 @@ static void *hilo_red(void *arg) {
             if (i >= 0) { c = &clientes[i]; c->visto = ahora; leer_saludo(c, b, (int)n); }
             else if (nclientes < MAX_CLIENTES) {
                 c = &clientes[nclientes++];
+                memset(c, 0, sizeof *c);
                 c->dir = de;
                 c->visto = ahora;
-                c->id[0] = 0;
-                c->nombre[0] = 0;
-                c->opus = 0;
                 leer_saludo(c, b, (int)n);
                 if (!nombre_de(ip) && nnombres < MAX_LISTA) {
                     nombres[nnombres].ip = ip;
@@ -433,19 +573,61 @@ static void *hilo_red(void *arg) {
                     if (pthread_create(&t, NULL, hilo_nombre, (void *)(uintptr_t)ip) == 0) pthread_detach(t);
                 }
             }
-            int ok = 1;
+            /* "SWXP" + volumen: aceptado (un móvil viejo solo mira los 4 primeros bytes).
+               "SWXW": esperando que lo acepten en el PC.
+               "SWXC" + id del PC + desafío: emparejado, tiene que firmarlo.
+               "SWXK" + id del PC + sal: aceptado, falta que escriban el código en el móvil. */
+            unsigned char r[4 + 8 + 16] = {'S', 'W', 'X', 'W'}; int nr = 4;
             if (c) {
                 char clave[24]; clave_de(c->id, ip, clave);
-                c->ok = ok = permitido(clave);
-                /* Se pregunta por un móvil a la vez; los demás esperan su turno. */
-                if (!ok && !g_preguntando[0]) {
+                Llave *ll = c->id[0] ? llave_de(c->id) : NULL;
+                if (!c->ok && !c->id[0]) c->ok = permitido(clave);
+                if (c->ok) { r[3] = 'P'; r[4] = (unsigned char)g_vol; nr = 5; }
+                else if (ll && !c->sinLlave) {
+                    if (!c->hayReto) { azar(c->reto, 16); c->hayReto = 1; }
+                    r[3] = 'C'; memcpy(r + 4, g_idPc, 8); memcpy(r + 12, c->reto, 16); nr = 28;
+                } else if (g_par.activo && strcmp(g_par.clave, clave) == 0) {
+                    r[3] = 'K'; memcpy(r + 4, g_idPc, 8); memcpy(r + 12, g_par.sal, 16); nr = 28;
+                } else if (!g_preguntando[0] && !(strcmp(g_pospuesto, clave) == 0 && ahora < g_pospuestoHasta)) {
+                    /* Se pregunta por un móvil a la vez; los demás esperan su turno. */
                     snprintf(g_preguntando, sizeof g_preguntando, "%s", clave);
                     g_idle_add(pedir_permiso, GUINT_TO_POINTER(ip));
                 }
             }
-            /* "SWXP" + volumen actual: un móvil viejo solo mira los 4 primeros bytes. */
-            char r[5] = {'S', 'W', 'X', ok ? 'P' : 'W', (char)g_vol};
-            sendto(s, r, ok ? 5 : 4, MSG_DONTWAIT, (struct sockaddr *)&de, sizeof de);
+            sendto(s, r, nr, MSG_DONTWAIT, (struct sockaddr *)&de, sizeof de);
+        } else if (b[3] == 'R' && n >= 36 && i >= 0 && clientes[i].hayReto && !clientes[i].ok) {
+            /* Respuesta al desafío: si la firma está bien, recibe audio; si no, se lo trata
+               como un móvil nuevo (se pregunta y se empareja de nuevo). */
+            Cliente *c = &clientes[i];
+            Llave *ll = llave_de(c->id);
+            c->hayReto = 0;
+            if (ll && respuesta_ok(ll->sec, c->reto, (const unsigned char *)b + 4)) {
+                c->ok = 1;
+                char r[5] = {'S', 'W', 'X', 'P', (char)g_vol};
+                sendto(s, r, 5, MSG_DONTWAIT, (struct sockaddr *)&de, sizeof de);
+            } else c->sinLlave = 1;
+        } else if (b[3] == 'N' && i >= 0 && !clientes[i].ok) {
+            clientes[i].sinLlave = 1; /* el móvil perdió su llave para este PC */
+        } else if (b[3] == 'E' && n >= 52 && i >= 0 && g_par.activo && clientes[i].id[0]) {
+            /* El móvil escribió el código: trae su llave cifrada con él. */
+            Cliente *c = &clientes[i];
+            char clave[24]; clave_de(c->id, ip, clave);
+            if (strcmp(clave, g_par.clave) == 0) {
+                unsigned char sec[32];
+                if (abrir_par(g_par.codigo, g_par.sal, c->id, (const unsigned char *)b + 4, sec)) {
+                    llave_poner(c->id, sec);
+                    memset(sec, 0, sizeof sec);
+                    c->ok = 1; c->sinLlave = 0; c->hayReto = 0;
+                    g_par.activo = 0; g_par.listo = 1; guardarLlaves = 1;
+                    char r[5] = {'S', 'W', 'X', 'P', (char)g_vol};
+                    sendto(s, r, 5, MSG_DONTWAIT, (struct sockaddr *)&de, sizeof de);
+                } else {
+                    /* Código equivocado: pocos intentos, para que no se pueda adivinar probando. */
+                    sendto(s, "SWXF", 4, MSG_DONTWAIT, (struct sockaddr *)&de, sizeof de);
+                    if (++g_par.intentos >= MAX_INTENTOS) g_par.activo = 0;
+                }
+                if (!g_par.activo) cerrarCodigo = 1;
+            }
         } else if (b[3] == 'V' && n >= 5 && i >= 0 && clientes[i].ok) {
             /* "SWXV" + volumen pedido desde el móvil (0..VOL_MAX). */
             int v = (unsigned char)b[4];
@@ -458,6 +640,8 @@ static void *hilo_red(void *arg) {
         else if (b[3] == 'B' && i >= 0) clientes[i] = clientes[--nclientes];
         pthread_mutex_unlock(&mx);
         if (guardar) { bloqueados_guardar(); alias_guardar(); }
+        if (guardarLlaves) llaves_guardar();
+        if (cerrarCodigo) g_idle_add(cerrar_codigo, NULL);
         /* La búsqueda se contesta a todos: el bloqueo se aplica al saludo, por id. */
         if (b[3] == 'D') {
             char r[80] = "SWXI";
@@ -973,7 +1157,45 @@ static void al_bloquear(GtkMenuItem *it, gpointer u) {
     actualizar_estado();
 }
 
-/* Un móvil nuevo pidió audio: se acepta una vez y queda recordado; si no, queda bloqueado. */
+/* Muestra el código hasta que el móvil lo escribe bien (la ventana se cierra sola) o se
+   cancela. Devuelve 1 si quedó emparejado. */
+static int emparejar(const char *clave, const char *quien) {
+    uint32_t x; char cod[7];
+    pthread_mutex_lock(&mx);
+    azar(&x, sizeof x);
+    snprintf(g_par.codigo, sizeof g_par.codigo, "%06u", (unsigned)(x % 1000000u));
+    azar(g_par.sal, sizeof g_par.sal);
+    snprintf(g_par.clave, sizeof g_par.clave, "%s", clave);
+    g_par.intentos = 0; g_par.listo = 0; g_par.activo = 1;
+    memcpy(cod, g_par.codigo, sizeof cod);
+    pthread_mutex_unlock(&mx);
+    GtkWidget *d = gtk_message_dialog_new(padre(), GTK_DIALOG_MODAL, GTK_MESSAGE_INFO, GTK_BUTTONS_CANCEL,
+                                          "Escribí este código en AudioWire, en %s:", quien);
+    gtk_message_dialog_format_secondary_markup(GTK_MESSAGE_DIALOG(d),
+        "<span size='xx-large' weight='bold'>%s</span>\n\nEsta ventana se cierra sola cuando quede emparejado.", cod);
+    gtk_window_set_title(GTK_WINDOW(d), "AudioWire · código");
+    gtk_window_set_keep_above(GTK_WINDOW(d), TRUE);
+    g_dlgCodigo = d;
+    gtk_dialog_run(GTK_DIALOG(d));
+    g_dlgCodigo = NULL;
+    gtk_widget_destroy(d);
+    pthread_mutex_lock(&mx);
+    int listo = g_par.listo, intentos = g_par.intentos;
+    g_par.activo = 0;
+    memset(g_par.codigo, 0, sizeof g_par.codigo);
+    if (!listo) { snprintf(g_pospuesto, sizeof g_pospuesto, "%s", clave); g_pospuestoHasta = ahora_ms() + 60000; }
+    pthread_mutex_unlock(&mx);
+    if (!listo && intentos >= MAX_INTENTOS) {
+        GtkWidget *a = gtk_message_dialog_new(padre(), GTK_DIALOG_MODAL, GTK_MESSAGE_WARNING, GTK_BUTTONS_OK,
+            "El código se escribió mal demasiadas veces. Volvé a conectar el móvil para probar con uno nuevo.");
+        gtk_dialog_run(GTK_DIALOG(a));
+        gtk_widget_destroy(a);
+    }
+    return listo;
+}
+
+/* Un móvil nuevo pidió audio: si se acepta, se empareja con un código y queda recordado;
+   si no, queda bloqueado. Las apps viejas (sin id) solo se aceptan por esta sesión. */
 static gboolean pedir_permiso(gpointer u) {
     uint32_t ip = GPOINTER_TO_UINT(u);
     char clave[24], nom[96], ipt[16], quien[128];
@@ -990,6 +1212,14 @@ static gboolean pedir_permiso(gpointer u) {
     gtk_window_set_keep_above(GTK_WINDOW(d), TRUE);
     int si = gtk_dialog_run(GTK_DIALOG(d)) == GTK_RESPONSE_YES;
     gtk_widget_destroy(d);
+    if (si && strncmp(clave, "ip:", 3) != 0) {
+        emparejar(clave, quien);
+        pthread_mutex_lock(&mx);
+        g_preguntando[0] = 0;
+        pthread_mutex_unlock(&mx);
+        actualizar_estado();
+        return G_SOURCE_REMOVE;
+    }
     pthread_mutex_lock(&mx);
     if (si) {
         if (!permitido(clave) && npermitidos < MAX_LISTA) snprintf(permitidos[npermitidos++], 24, "%s", clave);
@@ -1001,7 +1231,7 @@ static gboolean pedir_permiso(gpointer u) {
     }
     g_preguntando[0] = 0;
     pthread_mutex_unlock(&mx);
-    if (si) permitidos_guardar(); else { bloqueados_guardar(); alias_guardar(); }
+    if (!si) { bloqueados_guardar(); alias_guardar(); }
     actualizar_estado();
     return G_SOURCE_REMOVE;
 }
@@ -1197,7 +1427,7 @@ static void al_activar(GtkApplication *app, gpointer u) {
 
     bloqueados_cargar();
     alias_cargar();
-    permitidos_cargar();
+    llaves_cargar();
     pthread_t t;
     pthread_create(&t, NULL, hilo_red, NULL);
     pthread_create(&t, NULL, hilo_info, NULL);
