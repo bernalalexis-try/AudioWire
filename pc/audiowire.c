@@ -492,8 +492,8 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
         int i = buscar(&de), guardar = 0, bloqueado = 0, guardarLlaves = 0;
         if (b[3] == 'H') {
             /* Se mira el id del saludo, no la IP: el router puede cambiarla. */
-            Cliente s = {0}; leer_saludo(&s, b, n);
-            wchar_t clave[24]; clave_de(s.id, ip, clave);
+            Cliente sal = {0}; leer_saludo(&sal, b, n);
+            wchar_t clave[24]; clave_de(sal.id, ip, clave);
             bloqueado = esta_bloqueado(clave, ip, &guardar);
             if (bloqueado && i >= 0) { clientes[i] = clientes[--nclientes]; i = -1; }
         }
@@ -671,6 +671,7 @@ static DWORD WINAPI hilo_captura(LPVOID arg) {
 
         int canales = wfx->nChannels, salida = canales > 2 ? 2 : canales;
         buf = (short *)malloc((size_t)tamBuf * canales * sizeof(short));
+        if (!buf) { err = L"No hay memoria para la captura"; goto fin; }
         EnterCriticalSection(&cs);
         g_rate = (LONG)wfx->nSamplesPerSec; g_canales = salida;
         LeaveCriticalSection(&cs);
