@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- English texts. Android uses them when the phone is set to English. -->
+<resources>
+    <string name="estado_desconectado">Disconnected</string>
+    <string name="estado_conectando">Connecting to %1$s…</string>
+    <string name="estado_sin_respuesta">No answer from %1$s. Retrying…</string>
+    <string name="estado_codigo_mal">Wrong code. Try again with the one shown on %1$s.</string>
+    <string name="estado_pide_codigo">Enter the code shown on %1$s to pair this phone.</string>
+    <string name="estado_esperando">Waiting for you to accept this phone on %1$s…</string>
+    <string name="estado_reproduciendo">Playing from %1$s</string>
+    <string name="estado_sin_sonido">Connected to %1$s · no sound</string>
+    <string name="estado_error">Error: %1$s</string>
+    <string name="error_desconocido">unknown</string>
+    <string name="canal_reproduccion">Playback</string>
+    <string name="notif_conectado">Connected to %1$s</string>
+    <string name="hint_codigo">6-digit code</string>
+    <string name="boton_emparejar">Pair</string>
+    <string name="aviso_codigo_6">The code has 6 digits</string>
+    <string name="conectar_por_ip">Connect by IP</string>
+    <string name="boton_conectar">Connect</string>
+    <string name="aviso_falta_ip">Enter the PC\'s IP address</string>
+    <string name="volumen_pc">PC volume: %1$d %%</string>
+    <string name="boton_desconectar">Disconnect</string>
+    <string name="buscando">Looking for AudioWire on the network…</string>
+    <string name="toca_pc">Tap a PC to connect:</string>
+    <string name="pc_encontrado">PC found, connecting…</string>
+</resources>
