@@ -114,7 +114,7 @@ public class AudioService extends Service {
     private void detenerHilo() {
         if (vivo != null) vivo.set(false);
         if (hilo != null) {
-            try { hilo.join(800); } catch (InterruptedException ignored) { }
+            try { hilo.join(800); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             hilo = null;
         }
     }
@@ -180,8 +180,7 @@ public class AudioService extends Service {
         return n.trim();
     }
 
-    /* "SWXH" + id del teléfono + "\n" + nombre. Cabe en 64 bytes, que es lo que lee el PC
-       (uno viejo descarta un saludo más largo); un PC viejo ignora lo que sigue a "SWXH". */
+    /* El ANDROID_ID del teléfono, cortado a 16 caracteres ("" si no se puede leer). */
     private String idTelefono() {
         String id = null;
         try { id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID); }
@@ -268,6 +267,8 @@ public class AudioService extends Service {
         }
     }
 
+    /* "SWXH" + id del teléfono + "\n" + nombre. Cabe en 64 bytes, que es lo que lee el PC
+       (uno viejo descarta un saludo más largo); un PC viejo ignora lo que sigue a "SWXH". */
     private byte[] saludo() {
         String id = idTelefono();
         byte[] cab = ("SWXH" + id + "\n").getBytes(StandardCharsets.US_ASCII);
