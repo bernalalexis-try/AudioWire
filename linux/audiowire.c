@@ -16,6 +16,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <math.h>
+#include <errno.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -527,9 +528,14 @@ static void *hilo_red(void *arg) {
     a.sin_family = AF_INET;
     a.sin_port = htons(PUERTO);
     a.sin_addr.s_addr = INADDR_ANY;
-    if (bind(s, (struct sockaddr *)&a, sizeof a)) {
+    /* Si no se puede abrir la red se avisa el motivo real: "ocupado" solo si otro programa
+       ya usa el puerto. */
+    if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a)) {
+        int err = errno;
+        if (s >= 0) close(s);
         pthread_mutex_lock(&mx);
-        snprintf(g_errRed, sizeof g_errRed, "Puerto %d ocupado", PUERTO);
+        if (err == EADDRINUSE) snprintf(g_errRed, sizeof g_errRed, "Puerto %d ocupado", PUERTO);
+        else snprintf(g_errRed, sizeof g_errRed, "Red no disponible: %s", strerror(err));
         pthread_mutex_unlock(&mx);
         return NULL;
     }

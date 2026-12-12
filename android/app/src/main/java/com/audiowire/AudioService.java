@@ -51,7 +51,7 @@ public class AudioService extends Service {
     /* Le avisa al PC que este móvil decodifica Opus (los PCs viejos lo ignoran). */
     private static final byte[] OPUS = {'S', 'W', 'X', 'O'};
 
-    public static volatile String estado = "Desconectado";
+    public static volatile String estado = "";
     public static volatile boolean activo = false;
     public static volatile String nombrePc = null;
     /* Volumen de AudioWire en el PC (0..150), o -1 si el PC es viejo y no lo informa. */
@@ -105,7 +105,7 @@ public class AudioService extends Service {
     public void onDestroy() {
         detenerHilo();
         activo = false;
-        estado = "Desconectado";
+        estado = getString(R.string.estado_desconectado);
         if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         super.onDestroy();
@@ -114,7 +114,7 @@ public class AudioService extends Service {
     private void detenerHilo() {
         if (vivo != null) vivo.set(false);
         if (hilo != null) {
-            try { hilo.join(800); } catch (InterruptedException ignored) { }
+            try { hilo.join(800); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
             hilo = null;
         }
     }
@@ -142,7 +142,7 @@ public class AudioService extends Service {
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         Notification.Builder b;
         if (Build.VERSION.SDK_INT >= 26) {
-            nm.createNotificationChannel(new NotificationChannel(CANAL_ID, "Reproducción",
+            nm.createNotificationChannel(new NotificationChannel(CANAL_ID, getString(R.string.canal_reproduccion),
                     NotificationManager.IMPORTANCE_LOW));
             b = new Notification.Builder(this, CANAL_ID);
         } else {
@@ -151,7 +151,7 @@ public class AudioService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 0,
                 new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         Notification n = b.setContentTitle("AudioWire")
-                .setContentText("Conectado a " + ip)
+                .setContentText(getString(R.string.notif_conectado, ip))
                 .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentIntent(pi)
                 .setOngoing(true)
@@ -180,8 +180,7 @@ public class AudioService extends Service {
         return n.trim();
     }
 
-    /* "SWXH" + id del teléfono + "\n" + nombre. Cabe en 64 bytes, que es lo que lee el PC
-       (uno viejo descarta un saludo más largo); un PC viejo ignora lo que sigue a "SWXH". */
+    /* El ANDROID_ID del teléfono, cortado a 16 caracteres ("" si no se puede leer). */
     private String idTelefono() {
         String id = null;
         try { id = Settings.Secure.getString(getContentResolver(), Settings.Secure.ANDROID_ID); }
@@ -268,6 +267,8 @@ public class AudioService extends Service {
         }
     }
 
+    /* "SWXH" + id del teléfono + "\n" + nombre. Cabe en 64 bytes, que es lo que lee el PC
+       (uno viejo descarta un saludo más largo); un PC viejo ignora lo que sigue a "SWXH". */
     private byte[] saludo() {
         String id = idTelefono();
         byte[] cab = ("SWXH" + id + "\n").getBytes(StandardCharsets.US_ASCII);
@@ -380,7 +381,7 @@ public class AudioService extends Service {
 
     private void bucle(String ip, String quien, AtomicBoolean vivo) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
-        estado = "Conectando a " + quien + "…";
+        estado = getString(R.string.estado_conectando, quien);
         volPc = -1;
         volPedido.set(-1);
         DatagramSocket s = null;
@@ -434,14 +435,14 @@ public class AudioService extends Service {
                 }
                 if (ahora - ultimoEstado >= 250) {
                     ultimoEstado = ahora;
-                    if (ultimaRespuesta == 0) estado = "Conectando a " + quien + "…";
-                    else if (ahora - ultimaRespuesta > 3000) estado = "Sin respuesta de " + quien + ". Reintentando…";
+                    if (ultimaRespuesta == 0) estado = getString(R.string.estado_conectando, quien);
+                    else if (ahora - ultimaRespuesta > 3000) estado = getString(R.string.estado_sin_respuesta, quien);
                     else if (pideCodigo) estado = codigoMal
-                            ? "Código incorrecto. Prueba de nuevo con el que muestra " + quien + "."
-                            : "Escribe el código que muestra " + quien + " para emparejar este móvil.";
-                    else if (ahora - ultimaEspera < 3000) estado = "Esperando que aceptes este móvil en " + quien + "…";
-                    else if (ahora - ultimoAudio < 1000) estado = "Reproduciendo desde " + quien;
-                    else estado = "Conectado a " + quien + " · sin sonido";
+                            ? getString(R.string.estado_codigo_mal, quien)
+                            : getString(R.string.estado_pide_codigo, quien);
+                    else if (ahora - ultimaEspera < 3000) estado = getString(R.string.estado_esperando, quien);
+                    else if (ahora - ultimoAudio < 1000) estado = getString(R.string.estado_reproduciendo, quien);
+                    else estado = getString(R.string.estado_sin_sonido, quien);
                 }
 
                 p.setLength(buf.length);
@@ -548,7 +549,7 @@ public class AudioService extends Service {
                 if (w > 0) escritos += w / bytesFrame;
             }
         } catch (Exception e) {
-            estado = "Error: " + (e.getMessage() != null ? e.getMessage() : "desconocido");
+            estado = getString(R.string.estado_error, e.getMessage() != null ? e.getMessage() : getString(R.string.error_desconocido));
         } finally {
             volPc = -1;
             if (s != null) {

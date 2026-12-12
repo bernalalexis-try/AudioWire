@@ -469,9 +469,14 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
     a.sin_family = AF_INET;
     a.sin_port = htons(PUERTO);
     a.sin_addr.s_addr = INADDR_ANY;
-    if (bind(s, (struct sockaddr *)&a, sizeof a)) {
+    /* Si no se puede abrir la red se avisa el motivo real: "ocupado" solo si otro programa
+       ya usa el puerto. */
+    if (s == INVALID_SOCKET || bind(s, (struct sockaddr *)&a, sizeof a)) {
+        int err = WSAGetLastError();
+        if (s != INVALID_SOCKET) closesocket(s);
         EnterCriticalSection(&cs);
-        swprintf(g_errRed, 128, L"Puerto %d ocupado", PUERTO);
+        if (err == WSAEADDRINUSE || err == WSAEACCES) swprintf(g_errRed, 128, L"Puerto %d ocupado", PUERTO);
+        else swprintf(g_errRed, 128, L"Red no disponible (error %d)", err);
         LeaveCriticalSection(&cs);
         return 0;
     }
