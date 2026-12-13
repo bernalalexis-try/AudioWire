@@ -691,10 +691,13 @@ static DWORD WINAPI hilo_captura(LPVOID arg) {
                 BYTE *datos; UINT32 frames; DWORD flags;
                 if (FAILED(IAudioCaptureClient_GetBuffer(cc, &datos, &frames, &flags, NULL, NULL))) { paquete = 0; break; }
                 int silencio = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                /* ReleaseBuffer tiene que recibir los mismos frames que dio GetBuffer (o 0):
+                   si se recortan para que entren en buf, se libera igual el paquete entero. */
+                UINT32 recibidos = frames;
                 if (frames > tamBuf) frames = tamBuf;
                 if (silencio) memset(buf, 0, (size_t)frames * canales * sizeof(short));
                 else convertir(datos, buf, frames * canales, tipo, bytes);
-                IAudioCaptureClient_ReleaseBuffer(cc, frames);
+                IAudioCaptureClient_ReleaseBuffer(cc, recibidos);
                 if (canales > 2)
                     for (UINT32 f = 0; f < frames; f++) {
                         buf[f * 2] = buf[f * canales];

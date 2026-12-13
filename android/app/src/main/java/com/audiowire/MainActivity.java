@@ -54,7 +54,7 @@ public class MainActivity extends Activity {
     private final Map<String, String> encontrados = Collections.synchronizedMap(new LinkedHashMap<String, String>());
     private final Map<String, Long> vistos = Collections.synchronizedMap(new LinkedHashMap<String, Long>());
     private volatile boolean buscando = false;
-    private Thread hiloBusqueda;
+    private volatile Thread hiloBusqueda;
     private boolean desconectadoAMano = false;
     private long inicioBusqueda = 0;
     private String firmaLista = "";
@@ -282,7 +282,9 @@ public class MainActivity extends Activity {
             DatagramPacket p = new DatagramPacket(buf, buf.length);
             long ultimoEnvio = 0;
             List<InetAddress> dest = destinos();
-            while (buscando) {
+            /* Si se detiene y se vuelve a empezar enseguida (salir y volver a la app), el hilo
+               viejo sigue vivo hasta su timeout: termina al ver que ya hay otro hilo buscando. */
+            while (buscando && hiloBusqueda == Thread.currentThread()) {
                 long ahora = SystemClock.elapsedRealtime();
                 if (ahora - ultimoEnvio >= 1000) {
                     if (ahora - ultimoEnvio >= 5000) dest = destinos();

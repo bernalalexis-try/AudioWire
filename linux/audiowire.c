@@ -784,6 +784,7 @@ static void *hilo_captura(void *arg) {
             if (cambio) break;
         }
         pa_simple_free(s);
+        usleep(200000); /* como en el PC: si la lectura falla enseguida, no se reintenta sin pausa */
     }
     return NULL;
 }
