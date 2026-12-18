@@ -56,7 +56,7 @@ public class MainActivity extends Activity {
     private final Map<String, String> encontrados = Collections.synchronizedMap(new LinkedHashMap<String, String>());
     private final Map<String, Long> vistos = Collections.synchronizedMap(new LinkedHashMap<String, Long>());
     private volatile boolean buscando = false;
-    private Thread hiloBusqueda;
+    private volatile Thread hiloBusqueda;
     private boolean desconectadoAMano = false;
     private long inicioBusqueda = 0;
     private String firmaLista = "";
@@ -101,18 +101,18 @@ public class MainActivity extends Activity {
         filaCodigo.setPadding(0, dp(12), 0, dp(4));
         filaCodigo.setVisibility(View.GONE);
         campoCodigo = new EditText(this);
-        campoCodigo.setHint("Código de 6 números");
+        campoCodigo.setHint(R.string.hint_codigo);
         campoCodigo.setSingleLine(true);
         campoCodigo.setInputType(InputType.TYPE_CLASS_NUMBER);
         filaCodigo.addView(campoCodigo, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button emparejar = new Button(this);
-        emparejar.setText("Emparejar");
+        emparejar.setText(R.string.boton_emparejar);
         emparejar.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 String c = campoCodigo.getText().toString().trim();
                 if (!c.matches("[0-9]{6}")) {
-                    Toast.makeText(MainActivity.this, "El código tiene 6 números", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, R.string.aviso_codigo_6, Toast.LENGTH_SHORT).show();
                     return;
                 }
                 AudioService.codigoMal = false;
@@ -229,7 +229,7 @@ public class MainActivity extends Activity {
         layout.addView(listaPcs);
 
         TextView manual = new TextView(this);
-        manual.setText("Conectar por IP");
+        manual.setText(R.string.conectar_por_ip);
         manual.setTextSize(14f);
         manual.setPadding(0, dp(28), 0, 0);
         layout.addView(manual);
@@ -244,13 +244,13 @@ public class MainActivity extends Activity {
         campoIp.setText(prefs.getString("ip", ""));
         filaManual.addView(campoIp, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         Button ir = new Button(this);
-        ir.setText("Conectar");
+        ir.setText(R.string.boton_conectar);
         ir.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 String ip = campoIp.getText().toString().trim();
                 if (ip.isEmpty()) {
-                    Toast.makeText(MainActivity.this, "Escribe la IP del PC", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, R.string.aviso_falta_ip, Toast.LENGTH_SHORT).show();
                     return;
                 }
                 conectar(ip, null);
@@ -359,7 +359,9 @@ public class MainActivity extends Activity {
             DatagramPacket p = new DatagramPacket(buf, buf.length);
             long ultimoEnvio = 0;
             List<InetAddress> dest = destinos();
-            while (buscando) {
+            /* Si se detiene y se vuelve a empezar enseguida (salir y volver a la app), el hilo
+               viejo sigue vivo hasta su timeout: termina al ver que ya hay otro hilo buscando. */
+            while (buscando && hiloBusqueda == Thread.currentThread()) {
                 long ahora = SystemClock.elapsedRealtime();
                 if (ahora - ultimoEnvio >= 1000) {
                     if (ahora - ultimoEnvio >= 5000) dest = destinos();
@@ -446,8 +448,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static String textoVolumen(int v) {
-        return "Volumen en el PC: " + v + " %";
+    private String textoVolumen(int v) {
+        return getString(R.string.volumen_pc, v);
     }
 
     private void actualizar() {
@@ -455,7 +457,7 @@ public class MainActivity extends Activity {
         if (activo) {
             detenerBusqueda();
             textoEstado.setText(AudioService.estado);
-            boton.setText("Desconectar");
+            boton.setText(R.string.boton_desconectar);
             boton.setVisibility(View.VISIBLE);
             textoBusqueda.setVisibility(View.GONE);
             filaCodigo.setVisibility(AudioService.pideCodigo ? View.VISIBLE : View.GONE);
@@ -475,13 +477,13 @@ public class MainActivity extends Activity {
             iniciarBusqueda();
             intentarAutoConexion();
             if (AudioService.activo) return;
-            textoEstado.setText("Desconectado");
+            textoEstado.setText(R.string.estado_desconectado);
             boton.setVisibility(View.GONE);
             textoBusqueda.setVisibility(View.VISIBLE);
             int n = encontrados.size();
-            if (n == 0) textoBusqueda.setText("Buscando AudioWire en la red…");
-            else if (desconectadoAMano || n > 1) textoBusqueda.setText("Toca un PC para conectar:");
-            else textoBusqueda.setText("PC encontrado, conectando…");
+            if (n == 0) textoBusqueda.setText(R.string.buscando);
+            else if (desconectadoAMano || n > 1) textoBusqueda.setText(R.string.toca_pc);
+            else textoBusqueda.setText(R.string.pc_encontrado);
         }
         filaManual.setEnabled(!activo);
         campoIp.setEnabled(!activo);

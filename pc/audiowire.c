@@ -479,9 +479,14 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
     a.sin_family = AF_INET;
     a.sin_port = htons(PUERTO);
     a.sin_addr.s_addr = INADDR_ANY;
-    if (bind(s, (struct sockaddr *)&a, sizeof a)) {
+    /* Si no se puede abrir la red se avisa el motivo real: "ocupado" solo si otro programa
+       ya usa el puerto. */
+    if (s == INVALID_SOCKET || bind(s, (struct sockaddr *)&a, sizeof a)) {
+        int err = WSAGetLastError();
+        if (s != INVALID_SOCKET) closesocket(s);
         EnterCriticalSection(&cs);
-        swprintf(g_errRed, 128, L"Puerto %d ocupado", PUERTO);
+        if (err == WSAEADDRINUSE || err == WSAEACCES) swprintf(g_errRed, 128, L"Puerto %d ocupado", PUERTO);
+        else swprintf(g_errRed, 128, L"Red no disponible (error %d)", err);
         LeaveCriticalSection(&cs);
         return 0;
     }
@@ -502,8 +507,8 @@ static DWORD WINAPI hilo_red(LPVOID arg) {
         int i = buscar(&de), guardar = 0, bloqueado = 0, guardarLlaves = 0;
         if (b[3] == 'H') {
             /* Se mira el id del saludo, no la IP: el router puede cambiarla. */
-            Cliente s = {0}; leer_saludo(&s, b, n);
-            wchar_t clave[24]; clave_de(s.id, ip, clave);
+            Cliente sal = {0}; leer_saludo(&sal, b, n);
+            wchar_t clave[24]; clave_de(sal.id, ip, clave);
             bloqueado = esta_bloqueado(clave, ip, &guardar);
             if (bloqueado && i >= 0) { clientes[i] = clientes[--nclientes]; i = -1; }
         }
@@ -681,6 +686,7 @@ static DWORD WINAPI hilo_captura(LPVOID arg) {
 
         int canales = wfx->nChannels, salida = canales > 2 ? 2 : canales;
         buf = (short *)malloc((size_t)tamBuf * canales * sizeof(short));
+        if (!buf) { err = L"No hay memoria para la captura"; goto fin; }
         EnterCriticalSection(&cs);
         g_rate = (LONG)wfx->nSamplesPerSec; g_canales = salida;
         LeaveCriticalSection(&cs);
@@ -695,10 +701,13 @@ static DWORD WINAPI hilo_captura(LPVOID arg) {
                 BYTE *datos; UINT32 frames; DWORD flags;
                 if (FAILED(IAudioCaptureClient_GetBuffer(cc, &datos, &frames, &flags, NULL, NULL))) { paquete = 0; break; }
                 int silencio = (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0;
+                /* ReleaseBuffer tiene que recibir los mismos frames que dio GetBuffer (o 0):
+                   si se recortan para que entren en buf, se libera igual el paquete entero. */
+                UINT32 recibidos = frames;
                 if (frames > tamBuf) frames = tamBuf;
                 if (silencio) memset(buf, 0, (size_t)frames * canales * sizeof(short));
                 else convertir(datos, buf, frames * canales, tipo, bytes);
-                IAudioCaptureClient_ReleaseBuffer(cc, frames);
+                IAudioCaptureClient_ReleaseBuffer(cc, recibidos);
                 if (canales > 2)
                     for (UINT32 f = 0; f < frames; f++) {
                         buf[f * 2] = buf[f * canales];

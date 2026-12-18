@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Textos en español (idioma por defecto). La traducción al inglés está en values-en/strings.xml. -->
+<resources>
+    <string name="estado_desconectado">Desconectado</string>
+    <string name="estado_conectando">Conectando a %1$s…</string>
+    <string name="estado_sin_respuesta">Sin respuesta de %1$s. Reintentando…</string>
+    <string name="estado_codigo_mal">Código incorrecto. Prueba de nuevo con el que muestra %1$s.</string>
+    <string name="estado_pide_codigo">Escribe el código que muestra %1$s para emparejar este móvil.</string>
+    <string name="estado_esperando">Esperando que aceptes este móvil en %1$s…</string>
+    <string name="estado_reproduciendo">Reproduciendo desde %1$s</string>
+    <string name="estado_sin_sonido">Conectado a %1$s · sin sonido</string>
+    <string name="estado_error">Error: %1$s</string>
+    <string name="error_desconocido">desconocido</string>
+    <string name="canal_reproduccion">Reproducción</string>
+    <string name="notif_conectado">Conectado a %1$s</string>
+    <string name="hint_codigo">Código de 6 números</string>
+    <string name="boton_emparejar">Emparejar</string>
+    <string name="aviso_codigo_6">El código tiene 6 números</string>
+    <string name="conectar_por_ip">Conectar por IP</string>
+    <string name="boton_conectar">Conectar</string>
+    <string name="aviso_falta_ip">Escribe la IP del PC</string>
+    <string name="volumen_pc">Volumen en el PC: %1$d %%</string>
+    <string name="boton_desconectar">Desconectar</string>
+    <string name="buscando">Buscando AudioWire en la red…</string>
+    <string name="toca_pc">Toca un PC para conectar:</string>
+    <string name="pc_encontrado">PC encontrado, conectando…</string>
+</resources>
