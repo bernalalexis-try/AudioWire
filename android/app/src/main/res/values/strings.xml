@@ -24,4 +24,13 @@
     <string name="buscando">Buscando AudioWire en la red…</string>
     <string name="toca_pc">Toca un PC para conectar:</string>
     <string name="pc_encontrado">PC encontrado, conectando…</string>
+    <string name="bufer_pedido">Búfer: %1$d ms</string>
+    <string name="bufer_medido">Búfer real: %1$d ms · en cola ahora: %2$d ms</string>
+    <string name="latencia">Latencia</string>
+    <string name="modo_libre">Libre</string>
+    <string name="modo_ajustada">Ajustada</string>
+    <string name="modo_muy_ajustada">Muy ajustada</string>
+    <string name="modo_libre_info">La cola crece y baja sola según el Wi-Fi.</string>
+    <string name="modo_ajustada_info">Mantiene la cola en la mitad del búfer.</string>
+    <string name="modo_muy_ajustada_info">Mantiene unos 20 ms de cola: el mínimo retraso, ideal para varios móviles a la vez.</string>
 </resources>

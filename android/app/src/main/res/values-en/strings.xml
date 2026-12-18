@@ -24,4 +24,13 @@
     <string name="buscando">Looking for AudioWire on the network…</string>
     <string name="toca_pc">Tap a PC to connect:</string>
     <string name="pc_encontrado">PC found, connecting…</string>
+    <string name="bufer_pedido">Buffer: %1$d ms</string>
+    <string name="bufer_medido">Real buffer: %1$d ms · queued now: %2$d ms</string>
+    <string name="latencia">Latency</string>
+    <string name="modo_libre">Free</string>
+    <string name="modo_ajustada">Tight</string>
+    <string name="modo_muy_ajustada">Very tight</string>
+    <string name="modo_libre_info">The queue grows and shrinks on its own with the Wi-Fi.</string>
+    <string name="modo_ajustada_info">Keeps the queue at half the buffer.</string>
+    <string name="modo_muy_ajustada_info">Keeps about 20 ms queued: the lowest delay, ideal for several phones at once.</string>
 </resources>

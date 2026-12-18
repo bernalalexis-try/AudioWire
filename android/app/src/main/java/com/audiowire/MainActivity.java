@@ -191,13 +191,13 @@ public class MainActivity extends Activity {
 
         /* Latencia fija: con el mismo modo en todos los móviles, suenan parejos. */
         TextView tituloModo = new TextView(this);
-        tituloModo.setText("Latencia");
+        tituloModo.setText(R.string.latencia);
         tituloModo.setTextSize(15f);
         tituloModo.setPadding(0, dp(12), 0, 0);
         layout.addView(tituloModo);
         LinearLayout filaModo = new LinearLayout(this);
         filaModo.setOrientation(LinearLayout.HORIZONTAL);
-        String[] nombresModo = {"Libre", "Ajustada", "Muy ajustada"};
+        int[] nombresModo = {R.string.modo_libre, R.string.modo_ajustada, R.string.modo_muy_ajustada};
         for (int i = 0; i < 3; i++) {
             final int modo = i;
             botonesModo[i] = new Button(this);
@@ -267,16 +267,15 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static String textoBuferPedido(int ms) {
-        return "Búfer: " + ms + " ms";
+    private String textoBuferPedido(int ms) {
+        return getString(R.string.bufer_pedido, ms);
     }
 
     private void marcarModo() {
         int m = AudioService.modoLatencia;
         for (int i = 0; i < 3; i++) botonesModo[i].setAlpha(i == m ? 1f : 0.45f);
-        textoModo.setText(m == 0 ? "La cola crece y baja sola según el Wi-Fi."
-                : m == 1 ? "Mantiene la cola en la mitad del búfer."
-                : "Mantiene unos 20 ms de cola: el mínimo retraso, ideal para varios móviles a la vez.");
+        textoModo.setText(m == 0 ? R.string.modo_libre_info
+                : m == 1 ? R.string.modo_ajustada_info : R.string.modo_muy_ajustada_info);
     }
 
     private int dp(int v) {
@@ -469,7 +468,7 @@ public class MainActivity extends Activity {
                 textoVol.setText(textoVolumen(vol));
             }
             int real = AudioService.buferRealMs, cola = AudioService.colaMs;
-            textoMedido.setText(real < 0 ? "" : "Búfer real: " + real + " ms · en cola ahora: " + Math.max(cola, 0) + " ms");
+            textoMedido.setText(real < 0 ? "" : getString(R.string.bufer_medido, real, Math.max(cola, 0)));
         } else {
             textoMedido.setText("");
             filaVol.setVisibility(View.GONE);
