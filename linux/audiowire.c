@@ -469,12 +469,21 @@ static int16_t g_acum[OPUS_FRAMES * CANALES];
 static int g_nacum = 0;
 static uint32_t g_seqOpus = 0;
 
+/* Ajustes de compresión (menú "Compresión"): kbps (0 = automático, 128), modo rápido (menos CPU)
+   y conexión inestable (Opus manda datos de respaldo para reconstruir paquetes perdidos). */
+static volatile int g_opusKbps = 0, g_opusRapido = 0, g_opusFec = 0, g_opusCambio = 0;
+
 static void enviar_opus(const int16_t *pcm, int frames) {
-    if (!g_enc) {
+    if (!g_enc || g_opusCambio) {
+        if (g_enc) opus_encoder_destroy(g_enc);
+        g_opusCambio = 0;
         int err = 0;
         g_enc = opus_encoder_create(RATE, CANALES, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
         if (err != OPUS_OK) { g_enc = NULL; return; }
-        opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(128000));
+        opus_encoder_ctl(g_enc, OPUS_SET_BITRATE((g_opusKbps ? g_opusKbps : 128) * 1000));
+        opus_encoder_ctl(g_enc, OPUS_SET_COMPLEXITY(g_opusRapido ? 3 : 10));
+        opus_encoder_ctl(g_enc, OPUS_SET_INBAND_FEC(g_opusFec ? 1 : 0));
+        opus_encoder_ctl(g_enc, OPUS_SET_PACKET_LOSS_PERC(g_opusFec ? 10 : 0));
     }
     unsigned char paq[12 + 1500] = {'S', 'W', 'O', CANALES};
     poner32(paq + 4, RATE);
@@ -818,6 +827,77 @@ static void vol_guardar(void) {
     g_file_set_contents(ruta, txt, -1, NULL);
     g_free(dir);
     g_free(ruta);
+}
+
+/* ---- Compresión: "kbps rápido fec" en ~/.config/audiowire/compresion ---- */
+static const int KBPS_OPC[] = {0, 64, 96, 128, 192, 256};
+#define N_KBPS (int)(sizeof KBPS_OPC / sizeof KBPS_OPC[0])
+
+static char *ruta_compresion(void) {
+    return g_build_filename(g_get_user_config_dir(), "audiowire", "compresion", NULL);
+}
+
+static void comp_cargar(void) {
+    char *ruta = ruta_compresion(), *txt = NULL;
+    if (g_file_get_contents(ruta, &txt, NULL, NULL)) {
+        int k = 0, r = 0, f = 0;
+        if (sscanf(txt, "%d %d %d", &k, &r, &f) == 3 && k >= 0 && k <= 510) {
+            g_opusKbps = k; g_opusRapido = r != 0; g_opusFec = f != 0;
+        }
+        g_free(txt);
+    }
+    g_free(ruta);
+}
+
+static void comp_guardar(void) {
+    char *ruta = ruta_compresion(), *dir = g_path_get_dirname(ruta), txt[32];
+    g_mkdir_with_parents(dir, 0755);
+    snprintf(txt, sizeof txt, "%d %d %d\n", g_opusKbps, g_opusRapido, g_opusFec);
+    g_file_set_contents(ruta, txt, -1, NULL);
+    g_free(dir);
+    g_free(ruta);
+    g_opusCambio = 1; /* el encoder se rehace con el próximo audio */
+}
+
+static void al_elegir_kbps(GtkCheckMenuItem *it, gpointer kbps) {
+    if (!gtk_check_menu_item_get_active(it)) return;
+    g_opusKbps = GPOINTER_TO_INT(kbps);
+    comp_guardar();
+}
+static void al_rapido(GtkCheckMenuItem *it, gpointer u) {
+    (void)u;
+    g_opusRapido = gtk_check_menu_item_get_active(it);
+    comp_guardar();
+}
+static void al_fec(GtkCheckMenuItem *it, gpointer u) {
+    (void)u;
+    g_opusFec = gtk_check_menu_item_get_active(it);
+    comp_guardar();
+}
+
+static GtkWidget *menu_compresion(void) {
+    GtkWidget *m = gtk_menu_new();
+    GSList *grupo = NULL;
+    for (int i = 0; i < N_KBPS; i++) {
+        char t[32];
+        if (KBPS_OPC[i]) snprintf(t, sizeof t, "%d kbps", KBPS_OPC[i]);
+        else snprintf(t, sizeof t, "Automático");
+        GtkWidget *it = gtk_radio_menu_item_new_with_label(grupo, t);
+        grupo = gtk_radio_menu_item_get_group(GTK_RADIO_MENU_ITEM(it));
+        gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(it), g_opusKbps == KBPS_OPC[i]);
+        g_signal_connect(it, "toggled", G_CALLBACK(al_elegir_kbps), GINT_TO_POINTER(KBPS_OPC[i]));
+        gtk_menu_shell_append(GTK_MENU_SHELL(m), it);
+    }
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), gtk_separator_menu_item_new());
+    GtkWidget *rap = gtk_check_menu_item_new_with_label("Modo rápido (menos CPU)");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(rap), g_opusRapido);
+    g_signal_connect(rap, "toggled", G_CALLBACK(al_rapido), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), rap);
+    GtkWidget *fec = gtk_check_menu_item_new_with_label("Conexión inestable (repara cortes)");
+    gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(fec), g_opusFec);
+    g_signal_connect(fec, "toggled", G_CALLBACK(al_fec), NULL);
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), fec);
+    return m;
 }
 
 static GdkPixbuf *pixbuf_cuadrado(int m) {
@@ -1412,6 +1492,9 @@ static void al_menu_icono(GtkStatusIcon *i, guint boton, guint tiempo, gpointer 
     gtk_menu_shell_append(GTK_MENU_SHELL(m), abrir);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), silenciar);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), disp);
+    GtkWidget *comp = gtk_menu_item_new_with_label("Compresión");
+    gtk_menu_item_set_submenu(GTK_MENU_ITEM(comp), menu_compresion());
+    gtk_menu_shell_append(GTK_MENU_SHELL(m), comp);
     gtk_menu_shell_append(GTK_MENU_SHELL(m), gtk_separator_menu_item_new());
     gtk_menu_shell_append(GTK_MENU_SHELL(m), salir);
     gtk_widget_show_all(m);
@@ -1440,6 +1523,7 @@ static void al_activar(GtkApplication *app, gpointer u) {
     pbIdle = pixbuf_cuadrado(0);
     pbActivo = pixbuf_cuadrado(1);
     vol_cargar();
+    comp_cargar();
 
     ventana = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(ventana), "AudioWire");

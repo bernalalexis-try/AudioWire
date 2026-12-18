@@ -399,15 +399,25 @@ static short g_acum[OPUS_FRAMES * 2];
 static int g_nacum = 0;
 static DWORD g_seqOpus = 0;
 
+/* Ajustes de compresión (menú "Compresión"): kbps (0 = automático: 128 estéreo / 64 mono),
+   modo rápido (menos CPU, algo menos de calidad) y conexión inestable (Opus manda datos de
+   respaldo para reconstruir paquetes perdidos, a cambio de algo de calidad). */
+static volatile LONG g_opusKbps = 0, g_opusRapido = 0, g_opusFec = 0, g_opusCambio = 0;
+
 static int usa_opus(const Cliente *c) { return c->opus && g_rate == 48000; }
 
 static void enviar_opus(const short *pcm, int frames, int ch) {
-    if (!g_enc || g_encCanales != ch) {
+    if (!g_enc || g_encCanales != ch || g_opusCambio) {
         if (g_enc) opus_encoder_destroy(g_enc);
+        g_opusCambio = 0;
         int err = 0;
         g_enc = opus_encoder_create(48000, ch, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &err);
         if (err != OPUS_OK) { g_enc = NULL; return; }
-        opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(ch == 2 ? 128000 : 64000));
+        int kbps = g_opusKbps ? (int)g_opusKbps : (ch == 2 ? 128 : 64);
+        opus_encoder_ctl(g_enc, OPUS_SET_BITRATE(kbps * 1000));
+        opus_encoder_ctl(g_enc, OPUS_SET_COMPLEXITY(g_opusRapido ? 3 : 10));
+        opus_encoder_ctl(g_enc, OPUS_SET_INBAND_FEC(g_opusFec ? 1 : 0));
+        opus_encoder_ctl(g_enc, OPUS_SET_PACKET_LOSS_PERC(g_opusFec ? 10 : 0));
         g_encCanales = ch;
         g_nacum = 0;
     }
@@ -751,6 +761,44 @@ static int arrastrando = 0;
 #define CMD_SALIR 3
 #define CMD_DISP 100     /* + móvil * 3 + acción (0 activar/desactivar, 1 renombrar, 2 bloquear) */
 #define CMD_DESBLOQ 200  /* + posición en la lista de bloqueados */
+#define CMD_KBPS 300     /* + posición en KBPS_OPC */
+#define CMD_RAPIDO 320
+#define CMD_FEC 321
+
+static const LONG KBPS_OPC[] = {0, 64, 96, 128, 192, 256};
+#define N_KBPS (int)(sizeof KBPS_OPC / sizeof KBPS_OPC[0])
+
+static LONG reg_dword(const wchar_t *nombre, LONG def, LONG max) {
+    DWORD v, t = sizeof v;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", nombre, RRF_RT_REG_DWORD, NULL, &v, &t) == ERROR_SUCCESS && v <= (DWORD)max)
+        return (LONG)v;
+    return def;
+}
+static void comp_cargar(void) {
+    g_opusKbps = reg_dword(L"OpusKbps", 0, 510);
+    g_opusRapido = reg_dword(L"OpusRapido", 0, 1);
+    g_opusFec = reg_dword(L"OpusFec", 0, 1);
+}
+static void comp_guardar(void) {
+    DWORD v = (DWORD)g_opusKbps;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"OpusKbps", REG_DWORD, &v, sizeof v);
+    v = (DWORD)g_opusRapido;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"OpusRapido", REG_DWORD, &v, sizeof v);
+    v = (DWORD)g_opusFec;
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\AudioWire", L"OpusFec", REG_DWORD, &v, sizeof v);
+    g_opusCambio = 1; /* el encoder se rehace con el próximo audio */
+}
+static void menu_compresion(HMENU sub) {
+    for (int i = 0; i < N_KBPS; i++) {
+        wchar_t t[48];
+        if (KBPS_OPC[i]) swprintf(t, 48, L"%ld kbps", (long)KBPS_OPC[i]);
+        else wcscpy(t, L"Automático");
+        AppendMenuW(sub, MF_STRING | (g_opusKbps == KBPS_OPC[i] ? MF_CHECKED : 0), CMD_KBPS + i, t);
+    }
+    AppendMenuW(sub, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(sub, MF_STRING | (g_opusRapido ? MF_CHECKED : 0), CMD_RAPIDO, L"Modo rápido (menos CPU)");
+    AppendMenuW(sub, MF_STRING | (g_opusFec ? MF_CHECKED : 0), CMD_FEC, L"Conexión inestable (repara cortes)");
+}
 static ULONG menuIPs[MAX_CLIENTES];
 static wchar_t menuBloq[MAX_LISTA][24];
 static int nmenuIPs = 0, nmenuBloq = 0, estadoClic = 0;
@@ -1215,6 +1263,9 @@ static void menu_bandeja(HWND h) {
     HMENU d = CreatePopupMenu();
     menu_dispositivos(d);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)d, L"Dispositivos");
+    HMENU c = CreatePopupMenu();
+    menu_compresion(c);
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)c, L"Compresión");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING, CMD_SALIR, L"Salir");
     SetMenuDefaultItem(m, CMD_ABRIR, FALSE);
@@ -1409,6 +1460,10 @@ static LRESULT CALLBACK ventana(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             dispositivo_accion(h, (LOWORD(wp) - CMD_DISP) / 3, (LOWORD(wp) - CMD_DISP) % 3);
         else if (LOWORD(wp) >= CMD_DESBLOQ && LOWORD(wp) < CMD_DESBLOQ + MAX_LISTA)
             desbloquear(h, LOWORD(wp) - CMD_DESBLOQ);
+        else if (LOWORD(wp) >= CMD_KBPS && LOWORD(wp) < CMD_KBPS + N_KBPS) {
+            g_opusKbps = KBPS_OPC[LOWORD(wp) - CMD_KBPS]; comp_guardar();
+        } else if (LOWORD(wp) == CMD_RAPIDO) { g_opusRapido = !g_opusRapido; comp_guardar(); }
+        else if (LOWORD(wp) == CMD_FEC) { g_opusFec = !g_opusFec; comp_guardar(); }
         return 0;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: pintar(h); return 0;
@@ -1450,6 +1505,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show) {
     fEstado = fuente(11, FW_NORMAL);
     fDisp = fuente(8, FW_NORMAL);
     vol_cargar();
+    comp_cargar();
     brFondo = CreateSolidBrush(COL_FONDO);
 
     WM_TASKBAR_CREADA = RegisterWindowMessageW(L"TaskbarCreated");

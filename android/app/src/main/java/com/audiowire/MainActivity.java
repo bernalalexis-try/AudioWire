@@ -46,6 +46,8 @@ public class MainActivity extends Activity {
     private EditText campoCodigo;
     private TextView textoVol;
     private SeekBar barraVol;
+    private TextView textoBufer, textoMedido, textoModo;
+    private final Button[] botonesModo = new Button[3];
     private boolean tocandoVol = false;
     private long ultimoToqueVol = 0;
     private SharedPreferences prefs;
@@ -154,6 +156,69 @@ public class MainActivity extends Activity {
         filaVol.addView(barraVol);
         layout.addView(filaVol);
 
+        /* Búfer exacto en ms: menos ms = menos retraso, pero más cortes si el Wi-Fi tironea. */
+        AudioService.buferMs = Math.max(AudioService.BUFER_MIN,
+                Math.min(AudioService.BUFER_MAX, prefs.getInt("bufer_ms", AudioService.buferMs)));
+        AudioService.modoLatencia = Math.max(0, Math.min(2, prefs.getInt("modo_latencia", 0)));
+        textoBufer = new TextView(this);
+        textoBufer.setTextSize(15f);
+        textoBufer.setPadding(0, dp(12), 0, 0);
+        textoBufer.setText(textoBuferPedido(AudioService.buferMs));
+        layout.addView(textoBufer);
+        SeekBar barraBufer = new SeekBar(this);
+        barraBufer.setMax((AudioService.BUFER_MAX - AudioService.BUFER_MIN) / 5);
+        barraBufer.setProgress((AudioService.buferMs - AudioService.BUFER_MIN) / 5);
+        barraBufer.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar b, int v, boolean delUsuario) {
+                textoBufer.setText(textoBuferPedido(AudioService.BUFER_MIN + v * 5));
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar b) { }
+
+            @Override
+            public void onStopTrackingTouch(SeekBar b) {
+                int ms = AudioService.BUFER_MIN + b.getProgress() * 5;
+                AudioService.buferMs = ms;
+                prefs.edit().putInt("bufer_ms", ms).apply();
+            }
+        });
+        layout.addView(barraBufer);
+        textoMedido = new TextView(this);
+        textoMedido.setTextSize(13f);
+        layout.addView(textoMedido);
+
+        /* Latencia fija: con el mismo modo en todos los móviles, suenan parejos. */
+        TextView tituloModo = new TextView(this);
+        tituloModo.setText("Latencia");
+        tituloModo.setTextSize(15f);
+        tituloModo.setPadding(0, dp(12), 0, 0);
+        layout.addView(tituloModo);
+        LinearLayout filaModo = new LinearLayout(this);
+        filaModo.setOrientation(LinearLayout.HORIZONTAL);
+        String[] nombresModo = {"Libre", "Ajustada", "Muy ajustada"};
+        for (int i = 0; i < 3; i++) {
+            final int modo = i;
+            botonesModo[i] = new Button(this);
+            botonesModo[i].setText(nombresModo[i]);
+            botonesModo[i].setAllCaps(false);
+            botonesModo[i].setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    AudioService.modoLatencia = modo;
+                    prefs.edit().putInt("modo_latencia", modo).apply();
+                    marcarModo();
+                }
+            });
+            filaModo.addView(botonesModo[i], new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        layout.addView(filaModo);
+        textoModo = new TextView(this);
+        textoModo.setTextSize(13f);
+        layout.addView(textoModo);
+        marcarModo();
+
         textoBusqueda = new TextView(this);
         textoBusqueda.setTextSize(15f);
         textoBusqueda.setPadding(0, dp(8), 0, dp(4));
@@ -200,6 +265,18 @@ public class MainActivity extends Activity {
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
         }
+    }
+
+    private static String textoBuferPedido(int ms) {
+        return "Búfer: " + ms + " ms";
+    }
+
+    private void marcarModo() {
+        int m = AudioService.modoLatencia;
+        for (int i = 0; i < 3; i++) botonesModo[i].setAlpha(i == m ? 1f : 0.45f);
+        textoModo.setText(m == 0 ? "La cola crece y baja sola según el Wi-Fi."
+                : m == 1 ? "Mantiene la cola en la mitad del búfer."
+                : "Mantiene unos 20 ms de cola: el mínimo retraso, ideal para varios móviles a la vez.");
     }
 
     private int dp(int v) {
@@ -389,7 +466,10 @@ public class MainActivity extends Activity {
                 barraVol.setProgress(vol);
                 textoVol.setText(textoVolumen(vol));
             }
+            int real = AudioService.buferRealMs, cola = AudioService.colaMs;
+            textoMedido.setText(real < 0 ? "" : "Búfer real: " + real + " ms · en cola ahora: " + Math.max(cola, 0) + " ms");
         } else {
+            textoMedido.setText("");
             filaVol.setVisibility(View.GONE);
             filaCodigo.setVisibility(View.GONE);
             iniciarBusqueda();

@@ -47,6 +47,19 @@ On the PC, click the status line (`● Conectado · 2 móviles ▾`) or open **D
 
 The phone sends the name set in its Settings. With an older version of the app, only its IP address is shown.
 
+## Latency and compression
+
+On the phone:
+
+- **Búfer** (Buffer): set the exact size in milliseconds (20 to 200). Below it you see the real buffer Android gave and how much audio is queued. Fewer ms = less delay, but more dropouts if the Wi-Fi stutters.
+- **Latencia** (Latency): *Libre* (Free) lets the queue grow and shrink on its own; *Ajustada* (Tight) keeps it at half the buffer; *Muy ajustada* (Very tight) keeps it around 20 ms. With several phones connected, use the same mode on all of them so they play in sync.
+
+On the PC, the tray icon menu has **Compresión** (Compression), for phones that receive Opus:
+
+- **kbps:** more kbps = better quality and more Wi-Fi use. *Automático* (Automatic) uses 128 (stereo) or 64 (mono).
+- **Modo rápido** (Fast mode): uses less CPU, with slightly lower quality.
+- **Conexión inestable** (Unstable connection): adds backup data to rebuild the audio when packets are lost.
+
 ## Requirements
 
 - A Windows PC, or a Linux PC with GTK 3 and PulseAudio or PipeWire (Ubuntu 22.04, Debian 12, Fedora 35 or newer).

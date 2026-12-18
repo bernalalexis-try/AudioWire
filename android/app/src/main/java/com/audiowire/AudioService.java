@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
@@ -46,7 +47,6 @@ public class AudioService extends Service {
     public static final String EXTRA_IP = "ip";
     public static final int PUERTO = 5005;
     private static final String CANAL_ID = "audiowire";
-    private static final int RETRASO_MS = 60;
     private static final byte[] ADIOS = {'S', 'W', 'X', 'B'};
     /* Le avisa al PC que este móvil decodifica Opus (los PCs viejos lo ignoran). */
     private static final byte[] OPUS = {'S', 'W', 'X', 'O'};
@@ -63,6 +63,14 @@ public class AudioService extends Service {
     public static volatile boolean pideCodigo = false;
     public static volatile boolean codigoMal = false;
     public static volatile String codigoIngresado = null;
+
+    /* Búfer pedido en ms (lo elige la pantalla; si cambia, la pista se rehace sola). */
+    public static final int BUFER_MIN = 20, BUFER_MAX = 200;
+    public static volatile int buferMs = 60;
+    /* Latencia fija: 0 libre, 1 ajustada (mitad del búfer), 2 muy ajustada (~20 ms). */
+    public static volatile int modoLatencia = 0;
+    /* Lo que se muestra en pantalla: búfer real que dio Android y audio en cola, en ms (-1 si no hay pista). */
+    public static volatile int buferRealMs = -1, colaMs = -1;
 
     private static final SecureRandom AZAR = new SecureRandom();
 
@@ -84,6 +92,9 @@ public class AudioService extends Service {
             return START_NOT_STICKY;
         }
         String quien = nombrePc != null ? nombrePc : ip;
+        SharedPreferences cfg = getSharedPreferences("config", MODE_PRIVATE);
+        buferMs = Math.max(BUFER_MIN, Math.min(BUFER_MAX, cfg.getInt("bufer_ms", buferMs)));
+        modoLatencia = Math.max(0, Math.min(2, cfg.getInt("modo_latencia", modoLatencia)));
         iniciarPrimerPlano(quien);
         adquirirLocks();
         detenerHilo();
@@ -288,10 +299,10 @@ public class AudioService extends Service {
         return (b[p] & 0xFF) | (b[p + 1] & 0xFF) << 8 | (b[p + 2] & 0xFF) << 16 | (b[p + 3] & 0xFF) << 24;
     }
 
-    private AudioTrack crearPista(int rate, int canales) {
+    private AudioTrack crearPista(int rate, int canales, int ms) {
         int mascara = canales == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO;
         int minBuf = AudioTrack.getMinBufferSize(rate, mascara, AudioFormat.ENCODING_PCM_16BIT);
-        int deseado = rate * canales * 2 * RETRASO_MS / 1000;
+        int deseado = rate * canales * 2 * ms / 1000;
         AudioTrack.Builder b = new AudioTrack.Builder()
                 .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -399,7 +410,10 @@ public class AudioService extends Service {
             DatagramPacket p = new DatagramPacket(buf, buf.length);
 
             long ultimoHola = 0, ultimaRespuesta = 0, ultimoAudio = 0, ultimoEstado = 0, ultimaEspera = 0;
-            int rate = 0, canales = 0, seqEsperado = 0, escritos = 0, capacidad = 0;
+            int rate = 0, canales = 0, seqEsperado = 0, escritos = 0, capacidad = 0, buferPista = 0;
+            long excesoDesde = 0; /* desde cuándo la cola está por encima del objetivo (0 = no lo está) */
+            buferRealMs = -1;
+            colaMs = -1;
             boolean haySeq = false;
             byte[] idPcPar = null, salPar = null; /* de "SWXK": con qué PC y sal emparejar */
             pideCodigo = false;
@@ -506,11 +520,15 @@ public class AudioService extends Service {
                 ultimaRespuesta = ahora;
                 ultimoAudio = ahora;
 
-                if (pista == null || r != rate || ch != canales || opus != esOpus) {
+                int pedido = buferMs;
+                if (pista == null || r != rate || ch != canales || opus != esOpus || pedido != buferPista) {
                     if (pista != null) pista.release();
                     if (dec != null) { dec.release(); dec = null; }
-                    pista = crearPista(r, ch);
+                    pista = crearPista(r, ch, pedido);
+                    buferPista = pedido;
                     capacidad = pista.getBufferSizeInFrames();
+                    buferRealMs = (int) (capacidad * 1000L / r);
+                    excesoDesde = 0;
                     rate = r;
                     canales = ch;
                     escritos = 0;
@@ -538,12 +556,32 @@ public class AudioService extends Service {
                 }
                 seqEsperado = seq + 1;
                 haySeq = true;
+                colaMs = (int) (cola * 1000L / rate);
+
+                /* Latencia fija: si la cola queda por encima del objetivo un rato, se tira este
+                   paquete para volver al objetivo. Así todos los móviles en el mismo modo suenan
+                   con el mismo retraso, aunque el Wi-Fi haya acumulado audio de más. */
+                boolean tirar = false;
+                int modo = modoLatencia;
+                if (modo > 0) {
+                    int objetivo = modo == 1 ? capacidad / 2 : Math.max(rate / 50, 2 * frames);
+                    if (objetivo > capacidad - frames) objetivo = capacidad - frames;
+                    if (cola > objetivo + frames) {
+                        if (excesoDesde == 0) excesoDesde = ahora;
+                        tirar = ahora - excesoDesde >= (modo == 1 ? 200 : 50);
+                    } else excesoDesde = 0;
+                } else excesoDesde = 0;
+
                 if (opus) {
+                    if (tirar) {
+                        decodificar(dec, buf, 12, n - 12, pista, 0, bytesFrame);
+                        continue;
+                    }
                     /* Se decodifica siempre para no romper el decoder; si la cola está llena, se descarta. */
                     escritos += decodificar(dec, buf, 12, n - 12, pista, capacidad - cola, bytesFrame);
                     continue;
                 }
-                if (cola + frames > capacidad) continue;
+                if (tirar || cola + frames > capacidad) continue;
                 int w = pista.write(buf, 12, frames * bytesFrame);
                 if (w > 0) escritos += w / bytesFrame;
             }
@@ -551,6 +589,8 @@ public class AudioService extends Service {
             estado = "Error: " + (e.getMessage() != null ? e.getMessage() : "desconocido");
         } finally {
             volPc = -1;
+            buferRealMs = -1;
+            colaMs = -1;
             if (s != null) {
                 try {
                     s.send(new DatagramPacket(ADIOS, ADIOS.length, InetAddress.getByName(ip), PUERTO));

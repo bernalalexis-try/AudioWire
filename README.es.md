@@ -45,6 +45,19 @@ En el PC, haz clic en la línea de estado (`● Conectado · 2 móviles ▾`) o 
 
 El móvil envía el nombre que tiene en Ajustes. Con una versión anterior de la app solo se ve su IP.
 
+## Latencia y compresión
+
+En el móvil:
+
+- **Búfer:** elige el tamaño exacto en milisegundos (de 20 a 200). Debajo se ve el búfer real que dio Android y cuánto audio hay en cola. Menos ms = menos retraso, pero más cortes si el Wi-Fi tironea.
+- **Latencia:** *Libre* deja que la cola suba y baje sola; *Ajustada* la mantiene en la mitad del búfer; *Muy ajustada* la mantiene en unos 20 ms. Si conectas varios móviles, ponlos en el mismo modo para que suenen parejos.
+
+En el PC, el menú del ícono tiene **Compresión** (para los móviles que reciben Opus):
+
+- **kbps:** más kbps = mejor calidad y más uso del Wi-Fi. *Automático* usa 128 (estéreo) o 64 (mono).
+- **Modo rápido:** usa menos CPU, con algo menos de calidad.
+- **Conexión inestable:** agrega datos de respaldo para reconstruir el audio cuando se pierden paquetes.
+
 ## Requisitos
 
 - PC con Windows, o con Linux con GTK 3 y PulseAudio o PipeWire (Ubuntu 22.04, Debian 12, Fedora 35 o más nuevos).
